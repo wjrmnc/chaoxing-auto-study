@@ -1,5 +1,9 @@
+# 基础依赖
 playwright>=1.44
 requests>=2.31
-rapidocr-onnxruntime>=1.3.24
 Pillow>=10.0
 numpy
+
+# 图片题 OCR 组件由 install.sh 根据 Python 版本自动安装：
+#   Python >= 3.8  -> rapidocr>=3.0 + onnxruntime
+#   Python <= 3.12 -> 回退 rapidocr-onnxruntime>=1.3.24
