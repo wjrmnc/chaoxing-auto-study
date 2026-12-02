@@ -6,8 +6,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 最新版本 | **v1.1.3**（2026-12-02） |
-| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.1.3.zip`，12 个文件平铺在 zip 根目录，无需编译 |
+| 最新版本 | **v1.2.0**（2026-12-02） |
+| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.2.0.zip`，15 个文件平铺在 zip 根目录，无需编译 |
 | 运行环境 | Linux（含无桌面服务器）、Windows 均可；Python 3.8+ |
 | 许可证 | CC BY-NC-SA 4.0（非商业 · 署名 · 相同方式共享） |
 
@@ -25,7 +25,7 @@
 | 图片题 OCR | `rapidocr` 3.x 与 `rapidocr-onnxruntime` 双 API 自适应，图片题可识别选项 |
 | 断点续学 | `progress.json` 记录已完成课时，重启后自动跳过 |
 | 异常兜底 | AI 不可用时熔断 5 分钟并改用兜底答案，保证能提交、能解锁任务点 |
-| 一键安装 | Debian / Ubuntu / 麒麟(Kylin) / CentOS / RHEL / Rocky / Alma / Fedora / openSUSE / Arch / Alpine（Windows 手动安装，见「快速开始 · 方式三」） |
+| 一键安装 | Debian / Ubuntu / 麒麟(Kylin) / CentOS / RHEL / Rocky / Alma / Fedora / openSUSE / Arch / Alpine；**Windows 双击 `install.bat`** 同样一键（见「快速开始 · 方式三」） |
 | 后台运行 | `start.sh` 使用 systemd 托管，SSH 断开不中断，崩溃 15 秒自动重启 |
 
 ---
@@ -35,7 +35,7 @@
 ### 方式一：Releases 一键包（推荐）
 
 ```bash
-unzip chaoxing-auto-study-v1.1.3.zip -d chaoxing
+unzip chaoxing-auto-study-v1.2.0.zip -d chaoxing
 cd chaoxing
 bash install.sh                 # 普通用户运行即可，脚本内部按需调用 sudo
 vim config.json                 # 填写账号密码与 AI key（首次由 config.example.json 自动生成）
@@ -44,7 +44,7 @@ vim config.json                 # 填写账号密码与 AI key（首次由 confi
 
 ### 方式二：git clone 本仓库
 
-仓库根目录的 12 个文件与 Releases 一键包完全一致，因此也可以直接：
+仓库根目录的 15 个文件与 Releases 一键包完全一致，因此也可以直接：
 
 ```bash
 git clone https://github.com/wjrmnc/chaoxing-auto-study.git
@@ -56,24 +56,22 @@ vim config.json
 
 > **国内网络**：安装脚本内置 PyPI / Chromium 镜像回退，境外源超时会自动切换；也可直接 `bash install.sh --cn` 强制国内源。
 
-### 方式三：Windows
+### 方式三：Windows（双击安装）
 
-Windows 没有 `install.sh`（它按 Linux 发行版编写），手动几步即可；逐条图文版见一键包内 `使用教程.md` 第三章。
+一键包内自带 Windows 安装脚本：解压后**双击 `install.bat`**，自动完成「检测 Python → 建 `venv` → 装依赖 → 装 OCR → 下载 Chromium → 生成 `config.json`」六步（日志 `install.log`）。
 
 ```powershell
-python -m venv venv
-.\venv\Scripts\pip.exe install -r requirements.txt
-.\venv\Scripts\pip.exe install "rapidocr>=3.0" onnxruntime   # 可选，仅图片题需要
-.\venv\Scripts\playwright.exe install chromium             # 不要加 --with-deps
-Copy-Item config.example.json config.json                    # 用记事本填账号密码 / AI key
-.\venv\Scripts\python.exe main.py                          # 或 main.py --course "课程名"
+.\install.bat                       # 或直接双击
+notepad config.json                 # 填 username / password / ai.api_key
+.\run.bat                           # 启动
 ```
 
-- Python 建议 **3.10 ~ 3.12**（3.13+ 也能跑，OCR 走新版接口）；安装时勾选 `Add python.exe to PATH`。
+- 需要 64 位 Python **3.10 ~ 3.12**（3.13+ 可用，OCR 走新版接口）；安装时勾 `Add python.exe to PATH`。
 - 解压到**纯英文路径**（如 `D:\chaoxing`），中文或带空格的路径容易让浏览器 profile 出问题。
-- 后台常驻：任务计划程序（触发器「登录时」，程序 `venv\Scripts\python.exe`，参数 `main.py`），或
-  `Start-Process -WindowStyle Hidden`；日志中文乱码先执行 `chcp 65001`。
-- 在 Git Bash 里跑 `install.sh` 不行——它按 Linux 发行版设计，Windows 请走本节。
+- 可选参数：`-SkipOcr`（不装 OCR）、`-SkipBrowser`（不下载 Chromium）、`-ForceMirror`（强制国内镜像）、`-PythonExe "C:\Python312\python.exe"`、`-DryRun`（只检查）。
+- 一键安装失败时，按 `使用教程.md` 第三章「3.7 手动安装」逐条执行：`python -m venv venv` → `pip install -r requirements.txt` → `playwright.exe install chromium`（**不要加 `--with-deps`**，那是 Linux 装系统库用的）。
+- 后台常驻：任务计划程序（触发器「登录时」，程序 `venv\Scripts\python.exe`，参数 `main.py`），或 `Start-Process -WindowStyle Hidden`；日志中文乱码先 `chcp 65001`（`run.bat` 已自动处理）。
+- 在 Git Bash 里跑 `install.sh` 不行——它按 Linux 发行版设计，Windows 用 `install.bat`。
 
 
 ---
@@ -82,7 +80,7 @@ Copy-Item config.example.json config.json                    # 用记事本填�
 
 `install.sh` 会自动完成：系统依赖 → Python 虚拟环境 → 依赖包 → Chromium 浏览器 → 环境自检。
 
-> 本节仅适用于 **Linux / 麒麟服务器**。Windows 无需运行 `install.sh`，按「快速开始 · 方式三」手动安装。
+> 本节仅适用于 **Linux / 麒麟服务器**。Windows 请双击包内 `install.bat`（见「快速开始 · 方式三」），无需运行 `install.sh`。
 
 - **必须以普通用户身份运行**：`bash install.sh`。不要 `sudo bash install.sh`（sudo 下创建的文件属主会是 root），需要提权时脚本内部自行 `sudo`。
 - 首次运行时若不存在 `config.json`，脚本会自动从 `config.example.json` 复制生成；已存在则跳过，不会覆盖。
@@ -224,6 +222,9 @@ chaoxing-auto-study/
 ├── chaoxing.py            # 主逻辑：登录、遍历、视频播放、任务点校验、答题编排
 ├── ocr.py                 # OCR 封装：rapidocr 3.x / rapidocr-onnxruntime 双 API
 ├── main.py                # 入口：读配置、命令行参数、启动/收尾
+├── install.bat            # Windows 一键安装入口（双击即用）
+├── install.ps1            # Windows 一键安装实现（6 步，含镜像/OCR 回退）
+├── run.bat                # Windows 前台运行（自动 UTF-8）
 ├── install.sh             # 一键安装，仅 Linux（系统依赖、venv、Chromium、自检）
 ├── run.sh                 # 前台运行
 ├── start.sh               # 后台运行（systemd-run 托管，回退 nohup）
@@ -236,7 +237,7 @@ chaoxing-auto-study/
 └── tools/legacy/          # 历史脚本（旧部署方式，仅存档）
 ```
 
-> 仓库根目录只放「发布用」的 12 个文件，与 Releases 的 zip 一一对应；开发调试脚本统一放在 `tools/`，避免新手误执行。
+> 仓库根目录只放「发布用」的 15 个文件（12 个跨平台/Linux + 3 个 Windows 脚本），与 Releases 的 zip 一一对应；开发调试脚本统一放在 `tools/`，避免新手误执行。
 
 ---
 
@@ -260,7 +261,7 @@ chaoxing-auto-study/
 
 修改代码后请同步三处：本地一键包目录 → `学习通自动刷课一键包.zip` → Releases 资产（见 `使用教程.md` 的发布流程）。发布前确认：
 
-- 12 个文件平铺在 zip 根目录，`.sh` 权限 755、其余 644；
+- 15 个文件平铺在 zip 根目录，`.sh` 权限 755、`.bat`/`.ps1` 用 CRLF（`install.ps1` 带 UTF-8 BOM）、其余 644；
 - 不含 `config.json`、`progress.json`、`login_state.json`、`run.log`、`__pycache__`；
 - 不含真实手机号、密码、API Key、内网地址。
 
