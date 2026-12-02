@@ -6,8 +6,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 最新版本 | **v1.1.2**（2026-12-02） |
-| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.1.2.zip`，12 个文件平铺在 zip 根目录，无需编译 |
+| 最新版本 | **v1.1.3**（2026-12-02） |
+| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.1.3.zip`，12 个文件平铺在 zip 根目录，无需编译 |
 | 运行环境 | Linux（含无桌面服务器）、Windows 均可；Python 3.8+ |
 | 许可证 | CC BY-NC-SA 4.0（非商业 · 署名 · 相同方式共享） |
 
@@ -25,7 +25,7 @@
 | 图片题 OCR | `rapidocr` 3.x 与 `rapidocr-onnxruntime` 双 API 自适应，图片题可识别选项 |
 | 断点续学 | `progress.json` 记录已完成课时，重启后自动跳过 |
 | 异常兜底 | AI 不可用时熔断 5 分钟并改用兜底答案，保证能提交、能解锁任务点 |
-| 一键安装 | Debian / Ubuntu / 麒麟(Kylin) / CentOS / RHEL / Rocky / Alma / Fedora / openSUSE / Arch / Alpine |
+| 一键安装 | Debian / Ubuntu / 麒麟(Kylin) / CentOS / RHEL / Rocky / Alma / Fedora / openSUSE / Arch / Alpine（Windows 手动安装，见「快速开始 · 方式三」） |
 | 后台运行 | `start.sh` 使用 systemd 托管，SSH 断开不中断，崩溃 15 秒自动重启 |
 
 ---
@@ -35,7 +35,7 @@
 ### 方式一：Releases 一键包（推荐）
 
 ```bash
-unzip chaoxing-auto-study-v1.1.2.zip -d chaoxing
+unzip chaoxing-auto-study-v1.1.3.zip -d chaoxing
 cd chaoxing
 bash install.sh                 # 普通用户运行即可，脚本内部按需调用 sudo
 vim config.json                 # 填写账号密码与 AI key（首次由 config.example.json 自动生成）
@@ -56,11 +56,33 @@ vim config.json
 
 > **国内网络**：安装脚本内置 PyPI / Chromium 镜像回退，境外源超时会自动切换；也可直接 `bash install.sh --cn` 强制国内源。
 
+### 方式三：Windows
+
+Windows 没有 `install.sh`（它按 Linux 发行版编写），手动几步即可；逐条图文版见一键包内 `使用教程.md` 第三章。
+
+```powershell
+python -m venv venv
+.\venv\Scripts\pip.exe install -r requirements.txt
+.\venv\Scripts\pip.exe install "rapidocr>=3.0" onnxruntime   # 可选，仅图片题需要
+.\venv\Scripts\playwright.exe install chromium             # 不要加 --with-deps
+Copy-Item config.example.json config.json                    # 用记事本填账号密码 / AI key
+.\venv\Scripts\python.exe main.py                          # 或 main.py --course "课程名"
+```
+
+- Python 建议 **3.10 ~ 3.12**（3.13+ 也能跑，OCR 走新版接口）；安装时勾选 `Add python.exe to PATH`。
+- 解压到**纯英文路径**（如 `D:\chaoxing`），中文或带空格的路径容易让浏览器 profile 出问题。
+- 后台常驻：任务计划程序（触发器「登录时」，程序 `venv\Scripts\python.exe`，参数 `main.py`），或
+  `Start-Process -WindowStyle Hidden`；日志中文乱码先执行 `chcp 65001`。
+- 在 Git Bash 里跑 `install.sh` 不行——它按 Linux 发行版设计，Windows 请走本节。
+
+
 ---
 
 ## 安装说明
 
 `install.sh` 会自动完成：系统依赖 → Python 虚拟环境 → 依赖包 → Chromium 浏览器 → 环境自检。
+
+> 本节仅适用于 **Linux / 麒麟服务器**。Windows 无需运行 `install.sh`，按「快速开始 · 方式三」手动安装。
 
 - **必须以普通用户身份运行**：`bash install.sh`。不要 `sudo bash install.sh`（sudo 下创建的文件属主会是 root），需要提权时脚本内部自行 `sudo`。
 - 首次运行时若不存在 `config.json`，脚本会自动从 `config.example.json` 复制生成；已存在则跳过，不会覆盖。
@@ -155,7 +177,9 @@ vim config.json
 | `./start.sh --course "课程名"` | 后台运行（systemd 托管，崩溃自动重启，日志 `run.log`） |
 | `./status.sh` | 查看进程、最近日志、已完成课时数 |
 | `./stop.sh` | 停止运行（进度已保存在 `progress.json`，下次自动续学） |
+| `.\venv\Scripts\python.exe main.py --course "课程名"` | Windows 前台运行；`--course` 可写多次 |
 
+- 上表前 6 行是 **Linux** 脚本；Windows 直接用 `venv\Scripts\python.exe main.py`，没有 start/stop/status 脚本。
 - **无桌面服务器**：`config.json` 中 `headless: true`，否则会因缺少图形界面直接报错。
 - 扫码 / 滑块验证：首次登录建议有头运行一次，人工完成后会生成 `login_state.json`，后续可无头复用。
 
@@ -175,7 +199,7 @@ vim config.json
 
 | 问题 | 处理 |
 |---|---|
-| `ModuleNotFoundError: No module named 'playwright'` | 未在虚拟环境中运行：先 `bash install.sh`，再用 `./run.sh`（内部走 `venv/bin/python`） |
+| `ModuleNotFoundError: No module named 'playwright'` | 未在虚拟环境中运行：Linux 先 `bash install.sh` 再用 `./run.sh`；Windows 用 `venv\Scripts\python.exe` 启动 |
 | 启动直接报 `缺少图形界面` | 服务器无桌面：`headless` 改为 `true`；如需有头调试先装 `xvfb` 再 `xvfb-run -a ./run.sh` |
 | 登录后卡在验证码 / 滑块 | 改有头模式运行，手动完成一次；生成 `login_state.json` 后即可复用 |
 | 视频不动、进度条不走 | 查看 `run.log` 是否卡在 `idle_timeout`；确认未被平台要求重新登录；必要时 `./stop.sh` 后重启 |
@@ -185,6 +209,10 @@ vim config.json
 | 后台跑了但进程没起来 | `./status.sh` 看进程；systemd 方式失败时 `journalctl -u cxbot` 查原因 |
 | 想从头重跑某门课 | 删除 `progress.json` 中对应课程的 key（或整文件改名备份） |
 | 端口/代理相关报错 | `ai.proxy` 仅作用于 AI 请求；确认代理地址可用，或清空该字段直连 |
+| Windows：`python` 打开微软商店 | 是 Store 别名，改用 `py -3`，或在「设置 → 应用 → 应用执行别名」关闭 `python.exe` |
+| Windows：`playwright install` 后仍提示没有浏览器 | 重跑 `.\venv\Scripts\playwright.exe install chromium`，并检查安全软件是否删了 `%LOCALAPPDATA%\ms-playwright` |
+| Windows：日志中文乱码 | 先 `chcp 65001`，或设 `$env:PYTHONIOENCODING="utf-8"` |
+| Windows：想后台常驻 | 用任务计划程序（触发器「登录时」），或 `Start-Process -WindowStyle Hidden` |
 
 ---
 
@@ -196,7 +224,7 @@ chaoxing-auto-study/
 ├── chaoxing.py            # 主逻辑：登录、遍历、视频播放、任务点校验、答题编排
 ├── ocr.py                 # OCR 封装：rapidocr 3.x / rapidocr-onnxruntime 双 API
 ├── main.py                # 入口：读配置、命令行参数、启动/收尾
-├── install.sh             # 一键安装（系统依赖、venv、Chromium、自检）
+├── install.sh             # 一键安装，仅 Linux（系统依赖、venv、Chromium、自检）
 ├── run.sh                 # 前台运行
 ├── start.sh               # 后台运行（systemd-run 托管，回退 nohup）
 ├── status.sh              # 查看状态与日志
