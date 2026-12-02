@@ -7,7 +7,7 @@
 | 项 | 内容 |
 |---|---|
 | 最新版本 | **v1.1.2**（2026-12-02） |
-| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — 12 个文件平铺在 zip 根目录，无需编译 |
+| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.1.2.zip`，12 个文件平铺在 zip 根目录，无需编译 |
 | 运行环境 | Linux（含无桌面服务器）、Windows 均可；Python 3.8+ |
 | 许可证 | CC BY-NC-SA 4.0（非商业 · 署名 · 相同方式共享） |
 
@@ -35,8 +35,8 @@
 ### 方式一：Releases 一键包（推荐）
 
 ```bash
-unzip 学习通自动刷课一键包.zip
-cd 学习通自动刷课一键包
+unzip chaoxing-auto-study-v1.1.2.zip -d chaoxing
+cd chaoxing
 bash install.sh                 # 普通用户运行即可，脚本内部按需调用 sudo
 vim config.json                 # 填写账号密码与 AI key（首次由 config.example.json 自动生成）
 ./run.sh                        # 前台运行，便于观察日志 / 手动过验证码
