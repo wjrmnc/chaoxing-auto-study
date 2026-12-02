@@ -6,8 +6,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 最新版本 | **v1.2.0**（2026-12-02） |
-| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.2.0.zip`，15 个文件平铺在 zip 根目录，无需编译 |
+| 最新版本 | **v1.2.1**（2026-12-02） |
+| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.2.1.zip`，15 个文件平铺在 zip 根目录，无需编译 |
 | 运行环境 | Linux（含无桌面服务器）、Windows 均可；Python 3.8+ |
 | 许可证 | CC BY-NC-SA 4.0（非商业 · 署名 · 相同方式共享） |
 
@@ -35,7 +35,7 @@
 ### 方式一：Releases 一键包（推荐）
 
 ```bash
-unzip chaoxing-auto-study-v1.2.0.zip -d chaoxing
+unzip chaoxing-auto-study-v1.2.1.zip -d chaoxing
 cd chaoxing
 bash install.sh                 # 普通用户运行即可，脚本内部按需调用 sudo
 vim config.json                 # 填写账号密码与 AI key（首次由 config.example.json 自动生成）
@@ -59,6 +59,8 @@ vim config.json
 ### 方式三：Windows（双击安装）
 
 一键包内自带 Windows 安装脚本：解压后**双击 `install.bat`**，自动完成「检测 Python → 建 `venv` → 装依赖 → 装 OCR → 下载 Chromium → 生成 `config.json`」六步（日志 `install.log`）。
+
+Chromium 装在包内 `browsers/`（约 750 MB），不污染系统 `%LOCALAPPDATA%`，整个文件夹可整体搬迁；安装临时目录 `.install-tmp/` 完成后自动删除，`run.bat` 会自动指向 `browsers/`。
 
 ```powershell
 .\install.bat                       # 或直接双击
@@ -208,7 +210,8 @@ notepad config.json                 # 填 username / password / ai.api_key
 | 想从头重跑某门课 | 删除 `progress.json` 中对应课程的 key（或整文件改名备份） |
 | 端口/代理相关报错 | `ai.proxy` 仅作用于 AI 请求；确认代理地址可用，或清空该字段直连 |
 | Windows：`python` 打开微软商店 | 是 Store 别名，改用 `py -3`，或在「设置 → 应用 → 应用执行别名」关闭 `python.exe` |
-| Windows：`playwright install` 后仍提示没有浏览器 | 重跑 `.\venv\Scripts\playwright.exe install chromium`，并检查安全软件是否删了 `%LOCALAPPDATA%\ms-playwright` |
+| Windows：`playwright install` 后仍提示没有浏览器 | 一键安装会把内核放在包内 `browsers\`，确认它没被杀软删；重跑 `install.bat` 即可 |
+| Windows：`playwright install` 卡住不动 | 旧的 `%LOCALAPPDATA%\ms-playwright` 残留会卡死安装：删掉该目录，或 `$env:PLAYWRIGHT_BROWSERS_PATH="$PWD\browsers"` 后重装 |
 | Windows：日志中文乱码 | 先 `chcp 65001`，或设 `$env:PYTHONIOENCODING="utf-8"` |
 | Windows：想后台常驻 | 用任务计划程序（触发器「登录时」），或 `Start-Process -WindowStyle Hidden` |
 
@@ -231,6 +234,8 @@ chaoxing-auto-study/
 ├── status.sh              # 查看状态与日志
 ├── stop.sh                # 停止运行
 ├── config.example.json    # 配置模板
+├── venv/                  # （安装后生成）Python 虚拟环境
+├── browsers/              # （安装后生成）Chromium 内核约 750 MB，别手动删
 ├── requirements.txt       # Python 依赖
 ├── 使用教程.md             # 面向新手的图文步骤
 ├── tools/                 # 开发与调试脚本（不随一键包发布）

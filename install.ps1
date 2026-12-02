@@ -41,6 +41,8 @@ $CfgExample = Join-Path $Root 'config.example.json'
 $CfgFile   = Join-Path $Root 'config.json'
 $PipMirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 $PwMirror  = 'https://npmmirror.com/mirrors/playwright/'
+$TmpDir    = Join-Path $Root '.install-tmp'
+$BrowsersDir = Join-Path $Root 'browsers'
 
 $script:PyInfo = $null
 $script:OcrModule = '未安装'
@@ -70,43 +72,137 @@ function Write-Banner {
     Write-Host ''
 }
 
+# ------------------------------------------------------------------ 临时目录
+function Initialize-InstallTemp {
+    # 部分机器上系统 TEMP 不可写（企业策略、杀软、权限异常），pip / ensurepip /
+    # Playwright 的 node 会报 EPERM。这里统一切到包内临时目录，安装结束自动删除。
+    try {
+        if (-not (Test-Path $TmpDir)) { New-Item -ItemType Directory -Force -Path $TmpDir -ErrorAction Stop | Out-Null }
+        $env:TMP = $TmpDir
+        $env:TEMP = $TmpDir
+        $env:TMPDIR = $TmpDir
+        Write-Log ('临时目录：' + $TmpDir) 'INFO'
+
+        # 浏览器装在包内 browsers\ 目录：不污染系统目录，也避开 %LOCALAPPDATA%\ms-playwright 的
+        # 历史残留（旧版本/被杀软锁定会让 playwright 安装卡死）。run.bat 会设置同样的变量。
+        if (-not (Test-Path $BrowsersDir)) { New-Item -ItemType Directory -Force -Path $BrowsersDir -ErrorAction Stop | Out-Null }
+        $env:PLAYWRIGHT_BROWSERS_PATH = $BrowsersDir
+        Write-Log ('浏览器目录：' + $BrowsersDir) 'INFO'
+    } catch {
+        Write-Log ('无法使用包内临时目录，继续用系统 TEMP：' + $_.Exception.Message) 'WARN'
+    }
+}
+
+function Remove-InstallTemp {
+    try { if (Test-Path $TmpDir) { Remove-Item $TmpDir -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
+}
+
 # ------------------------------------------------------------------ 执行原生命令
+function Format-NativeArg {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]0x5C) { $bs++; continue }
+        if ($ch -eq '"') {
+            [void]$sb.Append([string][char]0x5C * ($bs * 2 + 1))
+            [void]$sb.Append('"')
+            $bs = 0
+            continue
+        }
+        if ($bs -gt 0) { [void]$sb.Append([string][char]0x5C * $bs); $bs = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($bs -gt 0) { [void]$sb.Append([string][char]0x5C * ($bs * 2)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-Native {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [Parameter(Mandatory = $false)][string[]]$Arguments = @(),
-        [string]$Label = ''
+        [string]$Label = '',
+        [int]$TimeoutSec = 0,
+        [switch]$IgnoreExitCode
     )
     if ($Label) { Write-Log ("  > " + $Label) }
     Write-Log ("    " + $Exe + " " + ($Arguments -join ' ')) 'INFO'
-    $output = & $Exe @Arguments 2>&1
-    $code = $LASTEXITCODE
-    if ($output) { $output | ForEach-Object { Write-Host ("    " + $_) } }
-    if ($code -ne 0) { throw ("命令失败，退出码 " + $code) }
-    return $output
+
+    $argLine = (($Arguments | ForEach-Object { Format-NativeArg $_ }) -join ' ')
+    $tmpRoot = [IO.Path]::GetTempPath()
+    $outFile = Join-Path $tmpRoot ("cx-out-" + [guid]::NewGuid().ToString('N') + ".log")
+    $errFile = Join-Path $tmpRoot ("cx-err-" + [guid]::NewGuid().ToString('N') + ".log")
+    $code = -1
+    $timedOut = $false
+    try {
+        $proc = Start-Process -FilePath $Exe -ArgumentList $argLine -WorkingDirectory $Root `
+            -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        # PowerShell 5.1 的已知问题：不先取一次 Handle，WaitForExit 后 ExitCode 会是空值
+        try { $null = $proc.Handle } catch { }
+        if ($TimeoutSec -gt 0) {
+            if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+                $timedOut = $true
+                try { $proc.Kill() } catch { }
+                try { $proc.WaitForExit(5000) | Out-Null } catch { }
+            }
+        } else {
+            $proc.WaitForExit()
+        }
+        if (-not $timedOut) {
+            $proc.WaitForExit()
+            try { $proc.Refresh() } catch { }
+            $code = $proc.ExitCode
+            if ($null -eq $code) { $code = 0 }
+        }
+    } finally {
+        foreach ($f in @($outFile, $errFile)) {
+            if ($f -and (Test-Path $f)) {
+                try {
+                    Get-Content $f -ErrorAction SilentlyContinue | ForEach-Object { if ($_ -ne '') { Write-Host ("    " + $_) } }
+                } catch { }
+                Remove-Item $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if ($timedOut) { throw ("步骤超时（" + $TimeoutSec + " 秒）") }
+    if ($code -ne 0 -and -not $IgnoreExitCode) { throw ("命令失败（退出码 " + $code + "）") }
+    return $code
 }
 
 function Invoke-Pip {
-    param([string[]]$PipArgs, [bool]$Required = $true, [string]$What = '依赖')
-    $base = @('-m', 'pip') + $PipArgs
+    param([string[]]$PipArgs, [bool]$Required = $true, [string]$What = '依赖', [int]$TimeoutSec = 900)
+    if (-not (Test-Path $VenvPy)) { throw ("找不到虚拟环境 Python：" + $VenvPy) }
+    $full = @('-m', 'pip') + @($PipArgs) + @('--disable-pip-version-check', '--no-input')
+    $attempts = New-Object System.Collections.ArrayList
     if ($ForceMirror) {
-        Invoke-Native $VenvPy ($base + @('-i', $PipMirror)) ("安装" + $What + "（国内镜像）")
-        return $true
+        [void]$attempts.Add(@{ Extra = @('-i', $PipMirror); Name = '国内镜像' })
+        [void]$attempts.Add(@{ Extra = @('-i', $PipMirror, '--no-cache-dir'); Name = '国内镜像 + 清空缓存' })
+    } else {
+        [void]$attempts.Add(@{ Extra = @(); Name = '默认源' })
+        [void]$attempts.Add(@{ Extra = @('-i', $PipMirror); Name = '国内镜像' })
+        [void]$attempts.Add(@{ Extra = @('--no-cache-dir'); Name = '清空缓存' })
+        [void]$attempts.Add(@{ Extra = @('-i', $PipMirror, '--no-cache-dir'); Name = '国内镜像 + 清空缓存' })
     }
-    try {
-        Invoke-Native $VenvPy $base ("安装" + $What)
-        return $true
-    } catch {
-        Write-Log ("默认源失败，改用国内镜像重试：" + $_.Exception.Message) 'WARN'
+    $i = 0
+    foreach ($a in $attempts) {
+        $i++
+        $label = '安装' + $What
+        if ($i -gt 1) { $label = $label + '（第 ' + $i + ' 次尝试：' + $a.Name + '）' }
         try {
-            Invoke-Native $VenvPy ($base + @('-i', $PipMirror)) ("安装" + $What + "（国内镜像）")
+            Invoke-Native -Exe $VenvPy -Arguments (@($full) + $a.Extra) -Label $label -TimeoutSec $TimeoutSec | Out-Null
+            Write-Log ('安装' + $What + ' 完成') 'OK'
             return $true
         } catch {
-            if ($Required) { throw ("安装" + $What + " 失败") }
-            Write-Log ("安装" + $What + " 失败，已跳过（不影响视频和文字题）") 'WARN'
-            return $false
+            Write-Log ($a.Name + ' 失败：' + $_.Exception.Message) 'WARN'
         }
     }
+    if ($Required) { throw ('安装' + $What + ' 失败（已依次尝试默认源、国内镜像、清空缓存）') }
+    Write-Log ('安装' + $What + ' 失败，已跳过（不影响其它功能）') 'WARN'
+    return $false
 }
 
 # ------------------------------------------------------------------ Python 检测
@@ -221,7 +317,7 @@ function Ensure-Venv {
 function Ensure-Requirements {
     if (-not (Test-Path $ReqFile)) { throw "缺少 requirements.txt，请确认解压完整：$ReqFile" }
     Write-Log '升级 pip' 'INFO'
-    try { Invoke-Native $VenvPy @('-m', 'pip', 'install', '-U', 'pip') } catch { Write-Log 'pip 升级失败，继续使用现有版本' 'WARN' }
+    try { Invoke-Native $VenvPy @('-m', 'pip', 'install', '-U', 'pip', '--no-cache-dir', '--disable-pip-version-check') '升级 pip' -TimeoutSec 240 | Out-Null } catch { Write-Log ('pip 升级失败，继续使用现有版本：' + $_.Exception.Message) 'WARN' }
     Invoke-Pip @('install', '-r', $ReqFile) $true '项目依赖' | Out-Null
     Write-Log '项目依赖安装完成' 'OK'
 }
@@ -246,15 +342,28 @@ function Ensure-Ocr {
 function Ensure-Browser {
     if ($SkipBrowser) { Write-Log '按参数跳过 Chromium 下载' 'WARN'; return }
     Write-Log '下载 Playwright 的 Chromium 内核（约 150MB，首次较慢）' 'INFO'
+
+    # 上次安装被中断时会残留 __dirlock，导致后面每次安装都报 EPERM
+    $lock = Join-Path $env:LOCALAPPDATA 'ms-playwright\__dirlock'
+    if (Test-Path $lock) {
+        try {
+            $age = (Get-Date) - (Get-Item $lock -Force).LastWriteTime
+            if ($age.TotalMinutes -gt 5) {
+                Remove-Item $lock -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Log '已清理上次中断残留的浏览器目录锁' 'WARN'
+            }
+        } catch { }
+    }
+
     $done = $false
     try {
-        Invoke-Native $VenvPy @('-m', 'playwright', 'install', 'chromium') 'playwright install chromium'
+        Invoke-Native $VenvPy @('-m', 'playwright', 'install', 'chromium') 'playwright install chromium' -TimeoutSec 1800
         $done = $true
     } catch {
         Write-Log '默认源下载失败，改用 npmmirror 镜像重试' 'WARN'
         $env:PLAYWRIGHT_DOWNLOAD_HOST = $PwMirror
         try {
-            Invoke-Native $VenvPy @('-m', 'playwright', 'install', 'chromium') 'playwright install chromium（镜像）'
+            Invoke-Native $VenvPy @('-m', 'playwright', 'install', 'chromium') 'playwright install chromium（镜像）' -TimeoutSec 1800
             $done = $true
         } finally {
             Remove-Item Env:\PLAYWRIGHT_DOWNLOAD_HOST -ErrorAction SilentlyContinue
@@ -262,14 +371,15 @@ function Ensure-Browser {
     }
     if (-not $done) { throw 'Chromium 下载失败，请检查网络后重跑 install.bat（或加 -ForceMirror）' }
 
-    $base = Join-Path $env:LOCALAPPDATA 'ms-playwright'
-    $hit = @()
-    if (Test-Path $base) { $hit = @(Get-ChildItem -LiteralPath $base -Directory -Filter 'chromium*' -ErrorAction SilentlyContinue) }
-    if ($hit.Count -gt 0) {
+    # 只看目录不够（版本可能对不上），真正启动一次才算装好
+    $probe = "from playwright.sync_api import sync_playwright;p=sync_playwright().start();b=p.chromium.launch();print('CHROMIUM_OK ' + b.version);b.close();p.stop()"
+    try {
+        Invoke-Native $VenvPy @('-c', $probe) '检测 Chromium 能否启动' -TimeoutSec 300 | Out-Null
         $script:BrowserOk = $true
-        Write-Log ("Chromium 就绪：" + $hit[0].Name) 'OK'
-    } else {
-        Write-Log "未在 $base 找到 chromium 目录，若运行时报缺少浏览器请重跑本脚本" 'WARN'
+        Write-Log 'Chromium 可以正常启动' 'OK'
+    } catch {
+        Write-Log ('Chromium 已下载但启动失败：' + $_.Exception.Message) 'WARN'
+        Write-Log '常见原因：被杀软删除、缺少 VC++ 运行库、系统版本过老；可加 -SkipBrowser 后手动处理' 'WARN'
     }
 }
 
@@ -334,6 +444,8 @@ function Main {
         return 0
     }
 
+    Initialize-InstallTemp
+
     Write-Log '2/6 创建虚拟环境' 'STEP'
     Ensure-Venv
 
@@ -351,6 +463,7 @@ function Main {
 
     Show-Summary
     Write-Log '安装完成' 'OK'
+    Remove-InstallTemp
     return 0
 }
 

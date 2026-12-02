@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
+if exist "%~dp0browsers" set "PLAYWRIGHT_BROWSERS_PATH=%~dp0browsers"
 if not exist "venv\Scripts\python.exe" (
     echo [ERROR] venv not found. Please run install.bat first.
     echo.
@@ -18,7 +19,7 @@ echo  Chaoxing Auto Study
 echo ============================================================
 echo.
 
-"venv\Scripts\python.exe" main.py %*
+"%~dp0venv\Scripts\python.exe" "%~dp0main.py" %*
 set "RC=%ERRORLEVEL%"
 
 echo.
