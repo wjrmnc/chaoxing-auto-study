@@ -303,7 +303,18 @@ VIDEO_PROBE_JS = r"""
   const cand = visible.length ? visible : videos;
   const v = cand.find(x => !x.paused) || cand[0];
   const dur = isFinite(v.duration) ? v.duration : 0;
-  return { found: true, cur: v.currentTime || 0, dur: dur, paused: !!v.paused, ended: !!v.ended };
+  const src = v.currentSrc || v.src || '';
+  let oid = '';
+  let finished = false;
+  try {
+    const fe = window.frameElement;
+    if (fe) {
+      const box = fe.closest('.videoContainer');
+      if (box && /(^|\s)ans-job-finished(\s|$)/.test(box.className || '')) finished = true;
+      try { oid = (JSON.parse(fe.getAttribute('data') || '{}').objectid) || ''; } catch (e) {}
+    }
+  } catch (e) {}
+  return { found: true, cur: v.currentTime || 0, dur: dur, paused: !!v.paused, ended: !!v.ended, src: src, oid: oid, finished: finished };
 }
 """
 
@@ -568,6 +579,14 @@ class ChaoxingBot:
         self.skip_done = bool(cfg.get("skip_done", True))
         self.max_courses = int(cfg.get("max_courses", 3))
         self.debug_html = bool(cfg.get("debug_html", False))
+        # 风控保护：被“多端登录/异常学习”警示反复打断时，限制重进次数并停刷，
+        # 避免不断重进-重播触发更严格的风控（甚至封号）。
+        self.reenter_max = max(1, int(cfg.get("reenter_max", 3)))
+        self.abort_on_warning = bool(cfg.get("abort_on_warning", True))
+        self._abort_reason = ""
+        self._warning_hits = 0
+        self._reenter_count = 0
+        self._resume_once = False
         self.pw = None
         self.browser = None
         self.page = None
@@ -633,8 +652,13 @@ class ChaoxingBot:
     def _on_dialog(self, d):
         """自动接受弹窗；若为作业提交失败，清除该作业的已提交标记以便重试。"""
         try:
-            msg = (d.message or "")[:80]
+            full = d.message or ""
+            msg = full[:80]
             log("自动确认弹窗:", msg)
+            if any(k in full for k in ("异常学习", "登入章节页面", "登录章节页面", "如非本人操作")):
+                self._warning_hits += 1
+                log("检测到超星登录异常警示(疑似多端登录/异常学习)，已关闭弹窗。"
+                    "请退出其他设备上的学习通，否则本节会反复被打断。")
             if "作业提交失败" in msg:
                 key = self.page.url if hasattr(self, "page") else ""
                 if key in self._submitted:
@@ -1030,6 +1054,9 @@ class ChaoxingBot:
                         _tb.print_exc()
                     except Exception:
                         pass
+            if self._abort_reason:
+                log("已停止全部刷课：", self._abort_reason)
+                return
             log("全部完成，祝学习顺利！")
         finally:
             self.shutdown()
@@ -1201,6 +1228,9 @@ class ChaoxingBot:
             else:
                 log("本课未确认识别为完成(unfinishCount>0)，不记录进度: %s" % name)
             self._submitted = set()
+            if self._abort_reason:
+                log("按风控保护停止本课程，不再进入后续课时")
+                return
             # 推进到下一节：先试箭头；箭头缺失或点击后课时未变化时，
             # 改用侧边栏课时列表直连跳转，避免整门课程提前结束。
             arrow_ok = self._goto_next_lesson()
@@ -1410,7 +1440,9 @@ class ChaoxingBot:
         try:
             self._goto(self.page, tpl.format(cur))
             self.page.wait_for_timeout(3000)
-            self._replayed = set()
+            # 重进后不要从头播：保留 _replayed，并让下一次探测改用“继续播放”而非“归零重播”，
+            # 这样即使被弹窗打断，已学进度也不会被清零。
+            self._resume_once = True
             return True
         except Exception as e:
             log("重进本节失败:", e)
@@ -1547,6 +1579,8 @@ class ChaoxingBot:
         post_next = None  # 点“下一页”后的加载缓冲期，期间不判空闲
         ended_video_url = None
         quiz_deadline = None  # 切到“章节测验”等内容卡后的作答时限；未切为 None
+        self._reenter_count = 0
+        self._resume_once = False
         # 任务点已全部完成 → 无需观看/作答，直接返回让上层点下一节
         uc = self._unfinish_count()
         if self._all_done_now():
@@ -1692,7 +1726,21 @@ class ChaoxingBot:
                         if lost_since is None:
                             lost_since = now
                         if now - lost_since > 20:
-                            log("内容丢失(可能被登录警示弹窗打断)，重新进入本节…")
+                            if self.abort_on_warning and self._warning_hits >= 2:
+                                self._abort_reason = (
+                                    "本节被超星登录异常警示(疑似多端登录/异常学习)反复打断，"
+                                    "已停止刷课以避免账号被更严格风控；"
+                                    "请在其他设备退出学习通(必要时按提示修改密码)后重跑。"
+                                )
+                                log("停刷原因:", self._abort_reason)
+                                break
+                            if self._reenter_count >= self.reenter_max:
+                                log("本节已因内容丢失重进 %d 次仍被打断，跳过本节。"
+                                    % self._reenter_count)
+                                break
+                            self._reenter_count += 1
+                            log("内容丢失(第%d/%d次，可能被登录警示弹窗打断)，重新进入本节…"
+                                % (self._reenter_count, self.reenter_max))
                             if self._reenter_lesson():
                                 lost_since = None
                                 content_seen = False
@@ -1833,42 +1881,64 @@ class ChaoxingBot:
         """
         rate = max(1.0, self.video_rate)
         self._cur_video_url = None
-        for f in self._frames():
+        # 同一小节可能有多个视频（各自独立的 video iframe）。逐个播放：
+        # 跳过已完成任务点，选中当前第一个未完成的视频，播放到结束后再轮到下一个；
+        # 全部完成才返回 ended，避免只刷最上面一个视频就误判本节完成。
+        vids = []
+        for idx, f in enumerate(self._frames()):
             try:
                 info = f.evaluate(VIDEO_PROBE_JS)
             except Exception:
                 continue
-            if not info or not info.get("found"):
-                continue
+            if info and info.get("found"):
+                vids.append((idx, f, info))
+        if not vids:
+            return "none"
+        chosen = None
+        for idx, f, info in vids:
             cur = info.get("cur") or 0
             dur = info.get("dur") or 0
-            key = f.url[:70]
-            self._cur_video_url = f.url
-            # 已播完：不调用播放JS（否则 video-js 会把结束的视频重新从头播，任务点永远登记不了）
-            if dur and dur > 5 and cur >= dur - 1:
-                return "ended"
-            if key not in self._replayed:
-                # 真人式点击播放按钮（受信任点击，满足浏览器用户手势/自动播放策略）
-                try:
-                    if f.locator(".vjs-big-play-button, .video-js, .big-play-button").count() > 0:
-                        f.locator(".vjs-big-play-button, .video-js, .big-play-button").first.click(timeout=2500, force=True)
-                except Exception:
-                    pass
-                try:
-                    f.evaluate(PLAYER_RESTART_JS.replace("__RATE__", repr(rate)))
-                    self._replayed.add(key)
-                    log("开始以 1 倍速真实观看本节视频…")
-                except Exception:
-                    pass
-                return "playing"
+            done = bool(info.get("finished")) or bool(info.get("ended"))
+            if not done and dur and dur > 5 and cur >= dur - 1:
+                done = True
+            if done:
+                continue
+            chosen = (idx, f, info)
+            break
+        if chosen is None:
+            return "ended"
+        idx, f, info = chosen
+        src = info.get("src") or ""
+        key = "%d|%s" % (idx, info.get("oid") or src or f.url)
+        self._cur_video_url = key
+        if getattr(self, "_resume_once", False):
+            self._resume_once = False
             try:
                 f.evaluate(PLAYER_PLAY_JS.replace("__RATE__", repr(rate)))
+                self._replayed.add(key)
+                log("重进本节后从已学进度继续播放（不再从头开始）…")
             except Exception:
                 pass
-            if dur and dur > 5 and cur >= dur - 1:
-                return "ended"
             return "playing"
-        return "none"
+        if key not in self._replayed:
+            # 真人式点击播放按钮（受信任点击，满足浏览器用户手势/自动播放策略）
+            try:
+                if f.locator(".vjs-big-play-button, .video-js, .big-play-button").count() > 0:
+                    f.locator(".vjs-big-play-button, .video-js, .big-play-button").first.click(timeout=2500, force=True)
+            except Exception:
+                pass
+            try:
+                f.evaluate(PLAYER_RESTART_JS.replace("__RATE__", repr(rate)))
+                self._replayed.add(key)
+                log("开始以 1 倍速真实观看本节第 %d/%d 个视频…" % (vids.index(chosen) + 1, len(vids)))
+            except Exception:
+                pass
+            return "playing"
+        try:
+            f.evaluate(PLAYER_PLAY_JS.replace("__RATE__", repr(rate)))
+        except Exception:
+            pass
+        return "playing"
 
     def _next_pending_inserted(self, dur):
         """从捕获的 initdata 中找当前视频里尚未 seek 作答的插入题。"""
