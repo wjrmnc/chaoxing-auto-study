@@ -20,6 +20,7 @@ import traceback
 from playwright.sync_api import sync_playwright
 
 from ai import AISolver
+from font_decode import FontDecoder
 from ocr import OCRer
 
 
@@ -50,7 +51,12 @@ EXTRACT_QUESTIONS_JS = r"""
     const recorded = !!py && (!!py.querySelector('.dui, .cuo, i[aria-label]') || /得分[：:]/.test(pyTxt) || /我的答案[：:]\s*\S/.test(pyTxt));
     const hasResult = !!el.querySelector('.dui, .cuo, i[aria-label="答案正确"], i[aria-label="答案错误"]');
     const locked = !!el.querySelector('input:disabled, textarea:disabled, [readonly], .readonly');
-    const isAnswered = !!el.querySelector('.on, .check_answer, .selected, .checkAnswer, .answered, input:checked')
+    // 注意：判断题的 radio 默认就带 checked="checked"（页面给个初始态），
+    // 若把 input:checked 当"已作答"，判断题会被整题跳过、只能靠默认值蒙对。
+    // 因此仅在**非判断题**时才把 input:checked 视为已作答。
+    const looksJudge = !!el.querySelector('input[type="radio"][value="true"], input[type="radio"][value="false"]');
+    const isAnswered = !!el.querySelector('.on, .check_answer, .selected, .checkAnswer, .answered')
+        || (!looksJudge && !!el.querySelector('input:checked'))
         || el.getAttribute('data-answered') === 'true'
         || recorded || hasResult || locked;
     if (isAnswered) return;
@@ -70,6 +76,21 @@ EXTRACT_QUESTIONS_JS = r"""
     optEls.forEach((o, i) => {
       const mk = o.querySelector('.mark_name, .mark, .q_letter, .opt-mark, .fl.mark_name');
       let letter = (mk ? (mk.innerText || '').trim() : '');
+      // 学习通新版作业页的字母在 <i class="fl">A、</i> 里
+      if (!letter) {
+        const fi = o.querySelector('i.fl, i');
+        const ft = fi ? (fi.innerText || '').trim() : '';
+        const fm = ft.match(/^([A-Ha-h])\s*[、.．)）]?/);
+        if (fm) letter = fm[1];
+      }
+      // 判断题：<li><b class="ri"></b><input type="radio" value="true"></li>
+      // 选项文本为空，只能靠 b.ri(对)/b.wr(错) 和 value=true/false 认出来
+      if (!letter && o.querySelector('b.ri, .ri')) letter = '正确';
+      if (!letter && o.querySelector('b.wr, .wr')) letter = '错误';
+      if (!letter) {
+        const jr = o.querySelector('input[type="radio"][value="true"], input[type="radio"][value="false"]');
+        if (jr) letter = (jr.value === 'true') ? '正确' : '错误';
+      }
       if (!letter) {
         const ar = (o.getAttribute('aria-label') || '').match(/^([A-Ha-h])\s/);
         if (ar) letter = ar[1];
@@ -86,14 +107,50 @@ EXTRACT_QUESTIONS_JS = r"""
       if (!letter) letter = String.fromCharCode(65 + i);
       const tx = o.querySelector('a.after, .fl.after') || o.querySelector('.answer_p, .ans-p, .option-text, .option-content, .qtOption, .content, label, a, span');
       let text = tx ? (tx.innerText || '').trim() : (o.innerText || '').trim();
+      // 判断题选项文本为空时，用字母占位，让下游「文本是否为对/错」的判定成立
+      if (!text && (letter === '正确' || letter === '错误')) text = letter;
       if (/^[A-Ha-h][.、．)）]\s*/.test(text) && !/^[A-Ha-h]$/.test(text)) text = text.replace(/^[A-Ha-h][.、．)）]\s*/, '');
       const images = Array.from(o.querySelectorAll('img')).map(img => img.src || img.getAttribute('data-src') || '').filter(Boolean);
       options.push({ letter: letter, text: text, images: images });
     });
     // 选项文本去掉字母前缀后全部为 对/错/正确/错误 → 本质是判断题
     if (type === 'single' && options.length >= 2 && options.every(o => /^(对|错|正确|错误)$/.test((o.text || '').replace(/^[A-Ha-h][.、．)）]?\s*/, '').trim()))) type = 'judge';
-    const blankCount = el.querySelectorAll('input[type="text"], input:not([type]), textarea, .blank').length;
-    out.push({ idx: idx, type: type, stem: stem, options: options, blankCount: blankCount });
+    // 结构性判定：判断题的 input value 恒为 true/false，这是最可靠的信号
+    if (options.some(o => o.letter === '正确' || o.letter === '错误')) type = 'judge';
+
+    // ★ 最可靠：学习通自己写在页面里的题型标记 <input type=hidden name="answertype<qid>" value="N">
+    //   实测取值：1=多选  2=填空  3=判断（0=单选，部分页面不写）
+    //   这个值由服务端下发，比 className / 题干文字 / DOM 结构猜测都准。
+    //   历史 bug：填空题（answertype=2）含 UEditor 的 <textarea>，被下面的
+    //   "有 textarea 就是简答"规则误判成 type=text，于是走简答 prompt 生成大段文字，
+    //   而填空题只要一个短词 → 必错。
+    let stype = '';
+    const stEl = el.querySelector('input[type="hidden"][name^="answertype"]');
+    if (stEl) stype = String(stEl.value || '').trim();
+    if (stype === '1') type = 'multi';
+    else if (stype === '2') type = 'fill';
+    else if (stype === '3') type = 'judge';
+    else if (stype === '0') type = 'single';
+
+    // 结构性兜底（仅在页面没给 answertype 时生效）
+    if (!stype && type !== 'judge') {
+      const nCb = el.querySelectorAll('input[type="checkbox"]').length;
+      const nRadio = el.querySelectorAll('input[type="radio"]').length;
+      const nTk = el.querySelectorAll('input[name^="tiankongsize"], textarea[id^="answerEditor"]').length;
+      if (nCb > 1) type = 'multi';
+      else if (nTk > 0) type = 'fill';          // 有"空"控件 → 填空，不是简答
+      else if (nRadio > 0 && type === 'multi') type = 'single';
+      else if (el.querySelectorAll('textarea').length > 0 && type !== 'fill') type = 'text';
+    }
+    // 填空空数：优先读页面下发的 tiankongsize（比数 textarea 准）
+    let blankCount = el.querySelectorAll('input[type="text"], input:not([type]), .blank').length;
+    const tks = el.querySelector('input[name^="tiankongsize"]');
+    if (tks) {
+      const ntk = parseInt(tks.value || '0', 10);
+      if (ntk > 0) blankCount = ntk;
+    }
+    if (!blankCount) blankCount = el.querySelectorAll('textarea[id^="answerEditor"], textarea[id^="answer"]').length;
+    out.push({ idx: idx, type: type, stem: stem, options: options, blankCount: blankCount, stuType: stype });
   });
   return out;
 }
@@ -115,6 +172,23 @@ ANSWER_CLICK_JS = r"""
   optEls.forEach((o) => {
     const mk = o.querySelector('.mark_name, .mark, .q_letter, .opt-mark, .fl.mark_name');
     let letter = (mk ? (mk.innerText || '').trim() : '').toUpperCase();
+    // 作业页（.TiMu）的字母在 <i class="fl">A、</i> 里，不在 .mark_name，必须单独取
+    if (!letter) {
+      const fi = o.querySelector('i.fl, i');
+      const ft = fi ? (fi.innerText || '').trim() : '';
+      const fm2 = ft.match(/^([A-Ha-h])\s*[、.．)）]?/);
+      if (fm2) letter = fm2[1].toUpperCase();
+    }
+    if (!letter) {
+      // 判断题：<li><b class="ri"></b><input type="radio" value="true"></li>
+      // b.ri = 对/正确，b.wr = 错/错误；选项里**没有任何文字**，只能认这两个类。
+      if (o.querySelector('b.ri, .ri')) letter = '正确';
+      else if (o.querySelector('b.wr, .wr')) letter = '错误';
+    }
+    if (!letter) {
+      const jr = o.querySelector('input[type="radio"][value="true"], input[type="radio"][value="false"]');
+      if (jr) letter = (jr.value === 'true') ? '正确' : '错误';
+    }
     if (!letter) {
       const ar = (o.getAttribute('aria-label') || '').match(/^([A-Ha-h])\s/);
       if (ar) letter = ar[1].toUpperCase();
@@ -135,20 +209,98 @@ ANSWER_CLICK_JS = r"""
     if (!hit && /^[A-Ha-h]/.test(txt) && set.has(txt.charAt(0).toUpperCase())) hit = true;
     if (hit) {
       try {
-        // 章节测验：直接勾选 radio/checkbox 并触发事件，再真实点击选项本体（a.after/label）完成交互
-        const inp = o.querySelector('input[type="radio"], input[type="checkbox"]');
-        if (inp) {
-          inp.checked = true;
-          try { inp.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
-          try { inp.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (e) {}
+        // 学习通作业页（.TiMu）的选项是 li[onclick="addChoice(this)"/"addMultipleChoice(this)"]，
+        // 这个 onclick 是「切换」语义：点一下选中，再点一下取消。
+        // 因此这里必须只点一次，绝不能再补点 label/父节点，否则等于点两次 → 答案被取消。
+        const oc = (o.getAttribute('onclick') || '');
+        if (/addChoice|addMultipleChoice/.test(oc)) {
+          const on = o.querySelector('.check_answer, .check_answer_dx');
+          if (!on) {
+            try { o.click(); } catch (e) {}
+          }
+          clicked++;
+          return;
         }
-        const target = o.querySelector('a.after, .fl.after') || o.querySelector('label') || o;
-        try { target.click(); } catch (e) {}
-        if (target !== o) { try { o.click(); } catch (e) {} }
+        // 学习通新版作业页的多选题：<li onclick="addcheck(qid)"> 内含
+        //   <label class="fl before"><input type="checkbox" value="A"></label>
+        // 实测要点（探针 _probe_multi2/_probe_multi3 验证）：
+        //   1) 点 li 本身**不会**勾选，必须点 label 或 input；
+        //   2) addcheck() 内部是 setTimeout(...,200) 才把已勾选的字母拼进隐藏域
+        //      #answer<qid>，点完立刻提交时隐藏域仍为空 → 服务器收到空答案。
+        // 因此这里点 label/input，并在下面统一补一次隐藏域同步。
+        const ocAdd = oc.match(/addcheck\((\d+)\)/);
+        if (ocAdd) {
+          const cb = o.querySelector('input[type="checkbox"], input[type="radio"]');
+          const lb = o.querySelector('label');
+          try {
+            if (cb) { cb.click(); } else if (lb) { lb.click(); } else { o.click(); }
+          } catch (e) {}
+          clicked++;
+          return;
+        }
+        // ===== 单选/多选/判断：优先直接操作真正的 input =====
+        // 实测（探针 _probe_single_fixture 验证）：<li><i class="fl">B、</i>
+        // <a class="fl"><p>正文</p></a><input type="radio" value="B"></li> 这种结构，
+        // 点 <a> 或 li **都不会**改变 radio.checked（radios 全为 false），
+        // 只有点 input 本体才会真的选中。因此 input 分支必须排在 <a> 分支之前。
+        const inp = o.querySelector('input[type="radio"], input[type="checkbox"]');
+        // 判断题的目标态：页面默认可能已 checked 了"对"，
+        // 若目标态与当前态一致就不用再点（点了反而会取消选中）。
+        // 判据必须是 inp.checked，不能用 inp.value（value 恒为 true/false）。
+        if (inp && /^(正确|错误|对|错)$/.test(String(letter || ''))) {
+          const wantTrue = set.has('正确') || set.has('对');
+          const isTrueOpt = String(inp.value) === 'true';
+          if (isTrueOpt === wantTrue && !inp.checked) { try { inp.click(); } catch (e) {} }
+          clicked++;
+          return;
+        }
+        if (inp) {
+          if (!inp.checked) {
+            try { inp.click(); } catch (e) {}
+          }
+          if (!inp.checked) {
+            // 兜底：某些页面的 input 被 CSS 隐藏或 pointer-events:none，click 无效，
+            // 此时直接置 checked 并广播事件，让页面的委托逻辑感知到变化。
+            inp.checked = true;
+            try { inp.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+            try { inp.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+          }
+          // 注意：这里**不能**再点 a.after 之类的"文字区域"做视觉联动。
+          // 选项上的点击处理器是切换（toggle）语义，补点一次等于把刚勾上的又取消，
+          // 实测这正是多选题「看起来点了、实际一个没选」的原因之一。
+          clicked++;
+          return;
+        }
+        // 无 input 的纯视觉勾选结构：<li><i class="fl">A、</i><a class="fl"><p>正文</p></a></li>
+        // 选项区由 jQuery 委托绑定，必须点到 a 或 p 上，且点完要回读状态。
+        const liA = o.querySelector('a.fl, a');
+        if (liA && /Zy_ulTop|Zy_ulBottom/.test((o.parentElement || {}).className || '')) {
+          try { liA.click(); } catch (e) {}
+          clicked++;
+          return;
+        }
+        {
+          const target = o.querySelector('label') || o;
+          try { target.click(); } catch (e) {}
+          if (target !== o) { try { o.click(); } catch (e) {} }
+        }
       } catch (e) {}
       clicked++;
     }
   });
+  // 关键：学习通 addcheck() 用 setTimeout 200ms 才把勾选结果写进隐藏域
+  // #answer<qid>，提交前必须让它有机会跑完，否则服务器收到空答案（多选题「压根不选」）。
+  try {
+    el.querySelectorAll('[onclick*="addcheck"]').forEach((li) => {
+      const m = (li.getAttribute('onclick') || '').match(/addcheck\((\d+)\)/);
+      if (!m) return;
+      const hid = document.getElementById('answer' + m[1]);
+      const boxes = Array.from(document.getElementsByName('answercheck' + m[1]));
+      const val = boxes.filter((b) => b.checked).map((b) => b.value).join('');
+      if (hid && hid.value !== val) hid.value = val;
+      if (typeof addcheck === 'function') { try { addcheck(m[1]); } catch (e) {} }
+    });
+  } catch (e) {}
   return clicked;
 }
 """
@@ -162,19 +314,63 @@ ANSWER_FILL_JS = r"""
   const qs = document.querySelectorAll(QS);
   const el = qs[idx];
   if (!el) return 0;
-  const inputs = Array.from(el.querySelectorAll('input[type="text"], input:not([type]), textarea, .blank'));
+  // 学习通作业页（.TiMu）的填空/简答用富文本 UEditor（umeditor），
+  // 真正的 textarea（id=answerEditor<qid><n>）是 display:none 的，
+  // 直接改它的 value 不会被页面保存，提交上去就是空答案。
+  // 实测结构（探针 _probe_fill2/_probe_fill3 验证）：
+  //   <textarea id="answerEditor2146750851" style="display:none">
+  //   <input type="hidden" name="tiankongsize214675085" value="1">   空数
+  //   <input type="hidden" name="answertype214675085" value="2">     2=填空
+  // 因此必须走 UE 实例，且 UE 未初始化时要有多重兜底，否则 n=0 静默失败。
+  // 简答题（answertype=4）的 textarea 是 id=answer<qid>（探针167 实测），
+  // 填空题（answertype=2）才是 answerEditor<qid><n>。两者都以 "answer" 开头，
+  // 用宽选择器一次覆盖；UE 实例（$EDITORUI/eduiNNN）都绑在这些隐藏 textarea 上。
+  const ueTas = Array.from(el.querySelectorAll('textarea[id^="answer"]'));
   let n = 0;
-  values.forEach((v, i) => {
-    if (inputs[i]) {
+  const setOne = (ta, val) => {
+    if (!ta) return false;
+    const html = /^<p[\\s>]/i.test(val) ? val : '<p>' + val + '</p>';
+    // ① 首选：UEditor 实例 setContent + sync（sync 才会把内容写回 textarea）
+    if (typeof UE !== 'undefined' && UE.getEditor) {
       try {
-        inputs[i].value = v;
-        inputs[i].dispatchEvent(new Event('input', { bubbles: true }));
-        inputs[i].dispatchEvent(new Event('change', { bubbles: true }));
-        try { inputs[i].blur(); } catch (e) {}
-        n++;
+        const ed = UE.getEditor(ta.id);
+        if (ed && ed.setContent) {
+          ed.setContent(html);
+          try { if (ed.sync) ed.sync(); } catch (e) {}
+          return true;
+        }
       } catch (e) {}
     }
-  });
+    // ② 兜底：直接写 textarea.value 并派发事件（部分页面用普通 textarea）
+    try {
+      ta.value = html;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    } catch (e) {}
+    return false;
+  };
+  if (ueTas.length) {
+    ueTas.forEach((ta, i) => {
+      if (i >= values.length) return;
+      if (setOne(ta, String(values[i]))) n++;
+    });
+    // 注意：这里即使只成功一部分也不能提前 return，
+    // 历史 bug 就是在 UE 未就绪时直接落进下面的 inputs 分支（该分支必然为空）。
+  } else {
+    // 普通填空题：可见的 text 输入框
+    const inputs = Array.from(el.querySelectorAll('input[type="text"], input:not([type]), .blank'));
+    inputs.forEach((ip, i) => {
+      if (i >= values.length) return;
+      try {
+        ip.value = String(values[i]);
+        ip.dispatchEvent(new Event('input', { bubbles: true }));
+        ip.dispatchEvent(new Event('change', { bubbles: true }));
+        try { ip.blur(); } catch (e) {}
+        n++;
+      } catch (e) {}
+    });
+  }
   return n;
 }
 """
@@ -184,12 +380,31 @@ CLICK_CONFIRM_JS = r"""
 () => {
   const all = Array.from(document.querySelectorAll('button, a.btn, .btn, input[type="button"], .submitBtn, .submitBtn2, .saveOpt, .next, .continue, .jumpBtn, .interrupt-topic button, .bluebtn, a.bluebtn, [role="button"]'));
   const vis = all.filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
-  const order = [/确\s*定/, /继\s*续/, /下一题/, /下一步/, /开始答题/, /答题完成/, /继续学习/];
+  const order = [/确\s*定/, /继\s*续/, /下一题/, /下一步/, /开始答题/, /答题完成/, /继续学习/,
+                 /^\s*提\s*交\s*$/];
   for (const re of order) {
     const hit = vis.find(b => re.test(b.innerText || b.value || b.textContent || ''));
     if (hit) { try { hit.click(); } catch (e) {} return true; }
   }
   return false;
+}
+"""
+
+# 把已勾选的选项同步进学习通的隐藏答案域 #answer<qid>。
+# addcheck() 自身有 200ms setTimeout，提交前补一次同步，避免多选题答案为空。
+SYNC_ANSWERS_JS = r"""
+() => {
+  let n = 0;
+  document.querySelectorAll('[onclick*="addcheck"]').forEach((li) => {
+    const m = (li.getAttribute('onclick') || '').match(/addcheck\((\d+)\)/);
+    if (!m) return;
+    const qid = m[1];
+    const boxes = Array.from(document.getElementsByName('answercheck' + qid));
+    const val = boxes.filter((b) => b.checked).map((b) => b.value).join('');
+    const hid = document.getElementById('answer' + qid);
+    if (hid && hid.value !== val) { hid.value = val; n++; }
+  });
+  return n;
 }
 """
 
@@ -235,6 +450,39 @@ VIDEOQUIZ_SUBMIT_JS = r"""
 }
 """
 
+# 读取上一轮作答后被判定的对错（视频插入题 / 章节测验 / 作业）
+# 学习通对错标记：.dui/.cuo、.rightIcon/.wrongIcon、#spanHas/#spanNot、.mark_answer .对
+JUDGE_RESULT_JS = r"""
+() => {
+  // 必须逐题遍历！早期版本用 document.querySelector('.dui,...') 取「第一个匹配」，
+  // 只要卷面里任意一题是对的，整卷就被判成「回答正确」——统计长期虚报成全对。
+  const QS = '.questionLi, .singleQuesId, .questionItem, #questionItem, .tkTopic';
+  // 对错图标是 CSS 背景图雪碧，元素本身无文字，宽度可能为 0，不能用宽度当可见性判据
+  const vis = (el) => {
+    if (!el) return false;
+    try {
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    } catch (e) {}
+    return true;
+  };
+  const out = [];
+  document.querySelectorAll(QS).forEach((el) => {
+    const ok = el.querySelector('.dui, .rightIcon, .correct, .answerRight, .icon-dui, i[aria-label="答案正确"]');
+    const no = el.querySelector('.cuo, .wrongIcon, .incorrect, .answerWrong, .icon-cuo, i[aria-label="答案错误"]');
+    let st = '';
+    if (vis(ok)) st = 'right';
+    else if (vis(no)) st = 'wrong';
+    if (!st) return;
+    const t = el.querySelector('.Zy_TItle, .TiMu') || el;
+    const sig = ((t.innerText || '').replace(/\s+/g, ' ').trim()).slice(0, 60);
+    if (!sig) return;
+    out.push({ st: st, sig: sig });
+  });
+  return out;
+}
+"""
+
 # 是否出现"疑似题目"但 EXTRACT 没匹配到（用于兜底与调试）
 PROBE_QUESTION_JS = r"""
 () => {
@@ -247,6 +495,92 @@ PROBE_QUESTION_JS = r"""
     if (r.width > 3 && r.height > 3) return true;
   }
   return false;
+}
+"""
+
+# 抓取页面里 font-cxsecret 的反爬字体（base64）。学习通章节测验/作业页会把部分汉字
+# 替换成私有字形，正文里因此出现「彃安彅彄」这类生僻乱码。取不到返回 null。
+FONT_GET_JS = r"""
+() => {
+  const grab = (rules) => {
+    for (const r of rules) {
+      try {
+        if (r.type === CSSRule.FONT_FACE_RULE && /cxsecret/i.test(r.style.fontFamily || '')) {
+          const src = r.style.src || '';
+          const m = src.match(/base64,([^"')]+)/);
+          if (m) return m[1];
+        }
+      } catch (e) {}
+    }
+    return null;
+  };
+  for (const ss of Array.from(document.styleSheets)) {
+    let rules = null;
+    try { rules = ss.cssRules; } catch (e) { continue; }   // 跨域样式表读不到，跳过
+    if (!rules) continue;
+    const got = grab(rules);
+    if (got) return got;
+  }
+  return null;
+}
+"""
+
+# 统计页面里出现了多少个「反爬占位字」。用于判断是否真的需要解码（避免无谓开销）。
+FONT_PROBE_JS = r"""
+() => {
+  const re = /cxsecret/i;
+  let used = false;
+  for (const ss of Array.from(document.styleSheets)) {
+    let rules = null;
+    try { rules = ss.cssRules; } catch (e) { continue; }
+    if (!rules) continue;
+    for (const r of rules) {
+      try {
+        if (r.type === CSSRule.FONT_FACE_RULE && re.test(r.style.fontFamily || '')) { used = true; break; }
+      } catch (e) {}
+    }
+    if (used) break;
+  }
+  return used;
+}
+"""
+
+# 抓取本节里的讨论卡：标题 + 详情页地址（讨论卡本身只是跳转卡片，正文在 groupweb）
+DISCUSS_CARDS_JS = r"""
+() => {
+  const el = document.getElementById('topicMainDiv');
+  if (!el) return null;
+  const url = el.getAttribute('data') || '';
+  if (!url) return null;
+  const tit = el.querySelector('.cardRightTit');
+  const desc = el.querySelector('.Booksspan');
+  return {
+    url: url,
+    title: tit ? (tit.innerText || '').trim() : '',
+    desc: desc ? (desc.innerText || '').trim() : ''
+  };
+}
+"""
+
+# 讨论详情页：判断我是否已回复，并返回题目正文
+DISCUSS_STATE_JS = r"""
+() => {
+  const out = {myUid: null, replied: false, topics: [], replyCount: 0};
+  const m = (document.cookie || '').match(/_uid=([^;]+)/);
+  if (m) out.myUid = m[1];
+  const content = document.querySelector('.replyContent');
+  if (content) out.topics.push((content.innerText || '').trim());
+  const items = Array.from(document.querySelectorAll('.topicDetail_replyList .topicDetail_replyItem'));
+  out.replyCount = items.length;
+  // 自己的回复：头像地址形如 https://photo.chaoxing.com/p/<uid>_120
+  if (out.myUid) {
+    out.replied = items.some(it => {
+      const img = it.querySelector('img');
+      const src = img ? (img.getAttribute('src') || '') : '';
+      return src.indexOf('/p/' + out.myUid + '_') >= 0 || src.indexOf('/p/' + out.myUid + '.') >= 0;
+    });
+  }
+  return out;
 }
 """
 
@@ -291,6 +625,20 @@ SUBMIT_WORK_JS = r"""
     }
   }
   return false;
+}
+"""
+
+# 部分章节测验页(如军事理论 doHomeWorkNew 帧)不渲染任何可见“提交”按钮，
+# DOM 里只剩页面自带函数链 btnBlueSubmit()->toadd()->#confirmSubWin。
+# 提交按钮路径不可用时，退回调用页面函数，后续仍走统一的“确认框点确定”流程。
+JS_SUBMIT_FALLBACK_JS = r"""
+() => {
+  try {
+    if (typeof window.btnBlueSubmit === 'function') { window.btnBlueSubmit(); return 'btnBlueSubmit'; }
+    if (typeof window.toadd === 'function') { window.toadd(); return 'toadd'; }
+    if (typeof window.submitCheckTimes === 'function') { window.submitCheckTimes(); return 'submitCheckTimes'; }
+  } catch (e) { return 'err:' + e; }
+  return '';
 }
 """
 
@@ -563,6 +911,19 @@ class ChaoxingBot:
         self._inserted_seeked = set()
         self._debug_dump_keys = {}
         self._answered_sig = {}
+        self._pending_judge = {}   # 题干 -> 本轮提交的答案，下一轮读对错
+        self._judged_sig = set()   # 已统计过的判定签名，防止已交作业页反复累计
+        self._text_done = set()    # 已作答的主观题题干键，避免重复生成答案
+        self._mem_file = "answer_memory.json"  # 答对/答错题的记忆缓存文件
+        self._memory = {}          # 签名 -> {"answer": str, "verdict": "right"/"wrong"}
+        self._load_memory()
+        self.stat_right = 0
+        self.stat_wrong = 0
+        # 字体反爬：章节测验会把部分汉字换成私有字形（如「彃安彅彄」=「延安文艺」），
+        # 不解码的话喂给 AI 的题干就是乱码，正确率会显著偏低。
+        self.font_decode = bool((cfg.get("ocr") or {}).get("decode_font", True))
+        self._font_maps = {}      # frame.url -> {码位:汉字}
+        self._fd = None
         self._lesson_key = ""
         self.video_rate = float(cfg.get("video_rate", 1.0))
         self.finish_mode = str(cfg.get("finish_mode", "watch"))
@@ -578,6 +939,8 @@ class ChaoxingBot:
         self.kp_next_max = int(cfg.get("kp_next_max", 10))
         self.skip_done = bool(cfg.get("skip_done", True))
         self.max_courses = int(cfg.get("max_courses", 3))
+        # 单门课程最多学几个课时（0/负数 = 不限）。用于试跑验证，避免一开就跑满整门课。
+        self.max_lessons = int(cfg.get("max_lessons", 0) or 0)
         self.debug_html = bool(cfg.get("debug_html", False))
         # 风控保护：被“多端登录/异常学习”警示反复打断时，限制重进次数并停刷，
         # 避免不断重进-重播触发更严格的风控（甚至封号）。
@@ -674,21 +1037,89 @@ class ChaoxingBot:
     def _submit_work_click(self, frame):
         """找到作业页“提交”按钮并用 Playwright 真实鼠标点击。
         enc_js_work.js 的 getEnc() 依赖真实点击坐标 (isTrusted=true)，
-        JS 合成 click 只会得到 (0|0)/(NaN|NaN)，导致服务端指纹校验失败。"""
+        JS 合成 click 只会得到 (0|0)/(NaN|NaN)，导致服务端指纹校验失败。
+
+        但部分章节测验/新版作业页（如军事理论 1.5/1.6 的 doHomeWorkNew 帧）
+        DOM 里根本不渲染「提交」按钮（无 .btnSubmit/.ZY_sub），页面只留了
+        JS 函数链 btnBlueSubmit()→toadd()→#confirmSubWin→submitCheckTimes()
+        →form1submit()。此时退回调用页面自带函数（等价于点「提交」），
+        后续确认框流程不变。"""
+        has_btn = False
         try:
-            if not frame.evaluate(SUBMIT_WORK_JS):
-                return False
+            has_btn = bool(frame.evaluate(SUBMIT_WORK_JS))
         except Exception:
-            return False
-        try:
-            loc = frame.locator('[data-bot-submit="1"]').first
+            has_btn = False
+        if has_btn:
             try:
-                loc.click(timeout=4000)
+                loc = frame.locator('[data-bot-submit="1"]').first
+                try:
+                    loc.click(timeout=4000)
+                except Exception:
+                    loc.click(timeout=4000, force=True)
             except Exception:
-                loc.click(timeout=4000, force=True)
-            return True
-        except Exception:
-            return False
+                return False
+        else:
+            try:
+                hit = frame.evaluate(JS_SUBMIT_FALLBACK_JS)
+            except Exception:
+                hit = None
+            if not hit:
+                return False
+            log("作业页无可见提交按钮，改用页面函数提交(%s)" % hit)
+        # 点「提交」后会弹出「确认提交？」二次确认框（#confirmSubWin），
+        # 必须再点其中的「确定」才会真正发请求。弹窗内按钮不参与指纹校验
+        # （enc 由外层提交按钮的真实鼠标事件生成），因此用 DOM click 即可。
+        # 注意：必须先确认框真的可见再点确定，否则会误点页面上别的“确定”按钮。
+        CONFIRM_SUBMIT_JS = """() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+          const cw = document.getElementById('confirmSubWin');
+          if (cw && vis(cw)) {
+            const ok = cw.querySelector('a.bluebtn, .layui-layer-btn0, .btnSure');
+            if (ok) { try { ok.click(); return 'confirmSubWin'; } catch (e) {} }
+          }
+          return null;
+        }"""
+        # 新版作业页(mooc1)的确认框由 workPop() 弹出，可能挂在 top 窗口
+        # （toadd 里是 if(top && top.workPop)），而提交按钮在 work iframe 内，
+        # 因此确认框的确定按钮也要到所有页面的 frame 里找。
+        CONFIRM_ANY_JS = """() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+          const btns = Array.from(document.querySelectorAll('a, button, input[type="button"], [role="button"]'));
+          const cands = btns.filter(b => vis(b) && /^(确定|确认提交|提交)$/.test((b.innerText || b.value || b.getAttribute('aria-label') || '').trim()));
+          // 新版页确认框是 #workpop 容器里的 #popok（aria-label=确定）；
+          // 其它变体：layui 弹窗按钮 / #confirmSubWin 的 a.bluebtn
+          const popup = cands.filter(b => b.closest('#workpop, .layui-layer, .mask, #confirmSubWin'));
+          const byId = document.getElementById('popok');
+          let pick = null;
+          if (popup.length) pick = popup[0];
+          else if (byId && vis(byId)) pick = byId;
+          else if (cands.length === 1) pick = cands[0];
+          if (pick) { try { pick.click(); return (pick.className || '').toString().slice(0, 40); } catch (e) {} }
+          return null;
+        }"""
+        confirmed = False
+        for _ in range(10):
+            try:
+                hit = frame.evaluate(CONFIRM_SUBMIT_JS)
+            except Exception:
+                hit = None
+            if hit:
+                confirmed = True
+                log("已点击提交确认框的确定(%s)" % hit)
+                break
+            for f in self.page.frames:
+                try:
+                    hit2 = f.evaluate(CONFIRM_ANY_JS)
+                except Exception:
+                    hit2 = None
+                if hit2:
+                    confirmed = True
+                    log("已在 frame %s 点击弹窗确认按钮(%s)" % ((f.url or "")[-60:], hit2))
+                    break
+            if confirmed:
+                break
+            frame.wait_for_timeout(500)
+        return True
 
     def _on_response(self, resp):
         """捕获视频播放器 initdata，解析视频内插入题信息；并记录作业提交(addStudentWorkNewWeb)的请求/响应，便于排查提交是否成功。"""
@@ -1045,6 +1476,12 @@ class ChaoxingBot:
             total = len(courses[: self.max_courses])
             for i, c in enumerate(courses[: self.max_courses], 1):
                 log("========== 课程 %d/%d: %s ==========" % (i, total, c["name"]))
+                # 把真实课程名注入 AI 的课程背景（knowledge_hint 是占位符时才覆盖，
+                # 用户手动填的有效 hint 不动）
+                hint = (self.cfg.get("ai") or {}).get("knowledge_hint") or ""
+                if not hint or hint.strip() in ("你的课程名称", ""):
+                    self.ai.hint = "课程名称《%s》" % c["name"].strip()
+                    log("AI 课程背景已注入：%s" % self.ai.hint)
                 try:
                     self.study_course(c)
                 except Exception as e:
@@ -1111,6 +1548,15 @@ class ChaoxingBot:
                 if l_.get("cid") and l_["cid"] not in done_set:
                     resume = l_
                     break
+        # 指定起始课时（试跑/定点验证用）：config.start_chapter 填 chapterId 即可直接从那节开始。
+        forced = str(self.cfg.get("start_chapter") or "").strip()
+        if forced and lessons:
+            cand = next((l_ for l_ in lessons if l_.get("cid") == forced), None)
+            if cand:
+                resume = cand
+                log("按配置 start_chapter=%s 指定起始课时: %s" % (forced, cand.get("name") or forced))
+            else:
+                log("start_chapter=%s 不在本课程课时列表内，忽略" % forced)
         if lessons and resume is None:
             log("进度表已覆盖本课程全部 %d 个已知课时，跳过该课程" % len(lessons))
             return
@@ -1230,6 +1676,9 @@ class ChaoxingBot:
             self._submitted = set()
             if self._abort_reason:
                 log("按风控保护停止本课程，不再进入后续课时")
+                return
+            if self.max_lessons and count >= self.max_lessons:
+                log("已学满 max_lessons=%d 个课时（试跑限制），结束本课程" % self.max_lessons)
                 return
             # 推进到下一节：先试箭头；箭头缺失或点击后课时未变化时，
             # 改用侧边栏课时列表直连跳转，避免整门课程提前结束。
@@ -1526,7 +1975,7 @@ class ChaoxingBot:
                   }
                   const cell = h.closest('.ncells, .chapterCell, li, div') || h;
                   const cls = (cell.className || '') + ' ' + (h.className || '');
-                  const blue = !!h.querySelector('span.roundpointStudent.blue')
+                  const blue = !!h.querySelector('span.roundpointStudent.blue, span.roundpoint.blue')
                       || /(done|succeed|finished|completed|studied)/i.test(cls)
                       || !!(cell.querySelector('img[src*=\"jobfinished\"], img[src*=\"done\"], i.done, i.succ'));
                   return {st: blue ? 'done' : 'clear', blue: blue};
@@ -1589,6 +2038,7 @@ class ChaoxingBot:
         if uc is not None and uc > 0:
             log("该课时待完成任务点: %d" % uc)
         completed = False
+        discuss_checked = False
         while True:
             try:
                 now = time.time()
@@ -1599,6 +2049,16 @@ class ChaoxingBot:
                     else:
                         log("本课处理超时且任务点未清零，不记完成")
                     break
+                # 讨论卡数量少、不占任务点计时，本节内先处理一轮（只做一次）
+                if not discuss_checked and now - start > 3:
+                    discuss_checked = True
+                    try:
+                        n_dis = self._handle_discussions()
+                        if n_dis:
+                            log("本节讨论处理完成 %d 条" % n_dis)
+                            last_activity = now
+                    except Exception as e:
+                        log("讨论处理异常：%s" % str(e)[:100])
                 touched = 0
                 for f in self._frames():
                     try:
@@ -1786,7 +2246,7 @@ class ChaoxingBot:
                     const cell = h.closest('.ncells, .chapterCell, li, div') || h;
                     const cls = (cell.className || '') + ' ' + (h.className || '');
                     const done = /(done|succeed|finished|completed|studied)/i.test(cls)
-                        || !!h.querySelector('span.roundpointStudent.blue')
+                        || !!h.querySelector('span.roundpointStudent.blue, span.roundpoint.blue')
                         || !!(cell.querySelector('img[src*="jobfinished"], img[src*="done"], i.done, i.succ'));
                     const name = (h.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
                     out.push({cid: cid, name: name, done: done});
@@ -1874,10 +2334,10 @@ class ChaoxingBot:
     def _handle_video(self):
         """返回 'none' / 'playing' / 'ended'。
 
-        纯真人模拟：1 倍速真实观看。
+        纯真人模拟：按 video_rate 倍速真实观看。
         - 首次遇到某视频：像真人一样点击播放按钮，并从 0 开始完整观看（保证插入题按时间点自然弹出作答、
           也保证服务端记录完整真实时长，避免快速完成/跳过被检测封号）。
-        - 之后保持 1 倍速播放；播完自然结束。
+        - 之后保持 video_rate 倍速播放；播完自然结束。
         """
         rate = max(1.0, self.video_rate)
         self._cur_video_url = None
@@ -1930,7 +2390,7 @@ class ChaoxingBot:
             try:
                 f.evaluate(PLAYER_RESTART_JS.replace("__RATE__", repr(rate)))
                 self._replayed.add(key)
-                log("开始以 1 倍速真实观看本节第 %d/%d 个视频…" % (vids.index(chosen) + 1, len(vids)))
+                log("开始以 %g 倍速真实观看本节第 %d/%d 个视频…" % (rate, vids.index(chosen) + 1, len(vids)))
             except Exception:
                 pass
             return "playing"
@@ -1961,6 +2421,9 @@ class ChaoxingBot:
             qs = frame.evaluate(EXTRACT_QUESTIONS_JS)
         except Exception:
             return 0
+        # 先读上一轮提交后的对错反馈（学习通的判题结果在提交后才渲染），
+        # 这样至少能把 AI 的错答记下来，便于统计与后续纠正。
+        self._collect_judge(frame)
         if not qs:
             # 疑似出现题目却未被标准结构识别 → 转储一次该帧 HTML 便于修正选择器
             self._answered_sig.pop((self._lesson_key, frame.url or ""), None)
@@ -1997,6 +2460,13 @@ class ChaoxingBot:
                 qs = frame.evaluate(EXTRACT_QUESTIONS_JS)
             except Exception:
                 pass
+        # 字体反爬：把题干/选项里被替换成私有字形的汉字还原，否则喂给 AI 的是乱码
+        fm = self._font_mapping(frame)
+        if fm:
+            for q in qs:
+                q["stem"] = self._dec_text(fm, q.get("stem"))
+                for o in q.get("options") or []:
+                    o["text"] = self._dec_text(fm, o.get("text"))
         if qs:
             sig_key = (self._lesson_key, frame.url or "")
             sig = tuple((q.get("type"), (q.get("stem") or "")[:60]) for q in qs)
@@ -2015,6 +2485,10 @@ class ChaoxingBot:
         for q in qs:
             if q.get("blankCount", 0) == 0 and not q.get("options"):
                 continue
+            # 已提交/锁定的作业页 UEditor 输入框会被移除，fill 抽取到 blankCount=0
+            # 却仍带 2 个伪 options → 不跳过就会白调 AI 并填空 []（实测 bug）
+            if q.get("type") == "fill" and not q.get("blankCount"):
+                continue
             ans = self._solve(frame, q)
             if ans is None:
                 continue
@@ -2023,6 +2497,13 @@ class ChaoxingBot:
         if touched == 0:
             # 无可作答项（选项/填空仍未渲染或未能求解）→ 不提交空答案，等下一轮轮询重试
             return 0
+        # 学习通 addcheck() 的隐藏域回填有 200ms 的 setTimeout，多选尤其需要等它落地，
+        # 否则提交的是空答案（批阅页显示「我的答案：」为空）。
+        try:
+            time.sleep(0.6)
+            frame.evaluate(SYNC_ANSWERS_JS)
+        except Exception:
+            pass
         try:
             frame.evaluate(CLICK_CONFIRM_JS)
         except Exception:
@@ -2053,6 +2534,274 @@ class ChaoxingBot:
         except Exception:
             pass
         return touched
+
+    # ---------------- 讨论帖 ----------------
+    def _handle_discussions(self):
+        """处理本节所有讨论卡：读取题目 → AI 生成回复 → 发帖。
+
+        讨论卡本身只是跳转卡片（#topicMainDiv，data 属性是详情页地址），
+        真正的输入框在 groupweb.chaoxing.com 的话题详情页里。
+        返回成功发帖（含已回复过）的条数。
+        """
+        cards = []
+        for f in self._frames():
+            try:
+                c = f.evaluate(DISCUSS_CARDS_JS)
+            except Exception:
+                c = None
+            if c and c.get("url"):
+                cards.append(c)
+        if not cards:
+            return 0
+
+        done = 0
+        for c in cards:
+            url = c["url"]
+            key = "discuss:" + url
+            if key in self.done:
+                done += 1
+                continue
+            topic = c.get("title") or ""
+            desc = c.get("desc") or ""
+            log("发现讨论：%s" % topic[:50])
+            try:
+                st = self._post_discussion(url, topic, desc)
+            except Exception as e:
+                log("讨论处理失败：%s" % str(e)[:120])
+                st = None
+            if st == "posted":
+                done += 1
+                self.done[key] = 1
+                self._save_progress()
+            elif st == "replied":
+                log("该讨论此前已回复，跳过")
+                done += 1
+                self.done[key] = 1
+                self._save_progress()
+        return done
+
+    def _post_discussion(self, url, topic, desc):
+        """打开讨论详情页并发表回复。返回 'posted' / 'replied' / None。"""
+        pg = self.page.context.new_page()
+        try:
+            self._goto(pg, url)
+            pg.wait_for_timeout(4000)
+            st = pg.evaluate(DISCUSS_STATE_JS)
+            if not st:
+                return None
+            if st.get("replied"):
+                return "replied"
+            # 讨论正文以详情页为准（卡片上的标题可能被截断）
+            real_topic = (st.get("topics") or [topic])[0] or topic
+            question = "这是一门课程的讨论区开放题，请用学生口吻作答，250 字左右，条理清晰。题目：%s\n补充说明：%s" % (
+                real_topic, desc or "")
+            try:
+                answer = self.ai.solve_text(question)
+            except Exception as e:
+                log("讨论 AI 生成失败：%s" % str(e)[:80])
+                return None
+            if not answer or len(answer.strip()) < 5:
+                log("AI 未生成有效回复，跳过该讨论")
+                return None
+            # 填入并提交
+            ta = pg.locator(".replyEdit textarea").first
+            ta.click()
+            ta.fill(answer)
+            pg.wait_for_timeout(600)
+            n_now = pg.evaluate("() => parseInt((document.querySelector('.replyEdit .wordcount')||{}).innerText||'0',10)")
+            if not n_now:
+                log("回复框未接收内容，跳过")
+                return None
+            pg.locator(".replyEdit .addReply").first.click()
+            pg.wait_for_timeout(5000)
+            st2 = pg.evaluate(DISCUSS_STATE_JS)
+            if st2 and st2.get("replied"):
+                log("讨论已发帖：%s" % real_topic[:40])
+                return "posted"
+            log("发帖后未在列表中看到自己的回复，可能失败")
+            return None
+        finally:
+            try:
+                pg.close()
+            except Exception:
+                pass
+
+    def _font_mapping(self, frame):
+        """取该帧的反爬字体映射 {码位:汉字}。没有字体反爬时返回 None（零成本）。"""
+        if not self.font_decode:
+            return None
+        key = frame.url or ""
+        if key in self._font_maps:
+            return self._font_maps[key]
+        try:
+            if not frame.evaluate(FONT_PROBE_JS):
+                self._font_maps[key] = None
+                return None
+        except Exception:
+            self._font_maps[key] = None
+            return None
+        try:
+            b64 = frame.evaluate(FONT_GET_JS)
+        except Exception:
+            b64 = None
+        if not b64:
+            self._font_maps[key] = None
+            return None
+        try:
+            if self._fd is None:
+                self._fd = FontDecoder()
+            mapping = self._fd.decode_font(b64)
+        except Exception as e:
+            log("字体解码失败(将按原样作答):", str(e)[:100])
+            self._font_maps[key] = None
+            return None
+        self._font_maps[key] = mapping or None
+        if mapping:
+            log("已解码字体反爬：%d 个字形" % len(mapping))
+        return self._font_maps[key]
+
+    @staticmethod
+    def _dec_text(mapping, s):
+        """按映射还原被替换的汉字；mapping 为 None 时原样返回。"""
+        if not mapping or not s:
+            return s
+        return "".join(mapping.get(ord(c), c) for c in s)
+
+    def _collect_judge(self, frame):
+        """读取上一轮作答的对错结果并累计统计。学习通只在提交后短时间显示判定标记。"""
+        if not self._pending_judge:
+            return
+        try:
+            rows = frame.evaluate(JUDGE_RESULT_JS)
+        except Exception:
+            return
+        if not isinstance(rows, list) or not rows:
+            return
+        right = wrong = 0
+        bad = []
+        matched = 0
+        for r in rows:
+            st = (r or {}).get("st")
+            sig = ((r or {}).get("sig") or "").strip()
+            if st not in ("right", "wrong"):
+                continue
+            # 已提交作业页会一直挂着判定图标，重复轮询会把同一卷反复计入统计；
+            # 按判定签名去重，每条判定只统计一次。
+            dj = st + "|" + sig
+            if dj in self._judged_sig:
+                continue
+            self._judged_sig.add(dj)
+            matched += 1
+            if st == "right":
+                right += 1
+            else:
+                wrong += 1
+            # 把判定结果对回本轮提交答案的题干，错题日志里带上「我的答案」
+            stem = self._match_pending(sig, r)
+            if st == "wrong":
+                ans = self._pending_judge.get(stem) if stem else None
+                bad.append("%s → 我答:%s" % (sig[:40], ans))
+            # 写入答案记忆：对题下次直接复用，错题下次避开该答案
+            if stem:
+                self._mem_record(stem, self._pending_judge.get(stem) or "",
+                                 "right" if st == "right" else "wrong")
+        if not matched:
+            return
+        self.stat_right += right
+        self.stat_wrong += wrong
+        self._pending_judge.clear()
+        if wrong:
+            log("判题结果：本卷第 %d 题，对%d/错%d（累计 对%d/错%d）错题：%s"
+                % (matched, right, wrong, self.stat_right, self.stat_wrong, "；".join(bad)))
+        else:
+            log("判题结果：本卷第 %d 题全部正确（累计 对%d/错%d）"
+                % (matched, self.stat_right, self.stat_wrong))
+
+    def _match_pending(self, sig, row=None):
+        """按题干前缀把批阅结果对回 _pending_judge 的键。
+
+        批阅页题干带「1 【判断题】」这类题号/题型前缀（实测：对 12 字互前缀匹配
+        全部失败，错题「我答:None」，答案记忆完全无法记录），匹配前先剥掉。
+        """
+        if not sig:
+            return None
+        n = self._norm_stem(sig)
+        # 剥掉批阅页的题号与题型标签：1 【判断题】xxx / 2 [单选题] xxx / 3、多选题xxx
+        n = re.sub(r"^\s*\d+\s*[、.．:：]?\s*", "", n)
+        n = re.sub(r"^\s*[【\[][^】\]]{1,6}[】\]]\s*", "", n)
+        if n in self._pending_judge:
+            return n
+        for k in self._pending_judge:
+            if not k:
+                continue
+            if k.startswith(n[:12]) or n.startswith(k[:12]):
+                return k
+        # 兜底：取题干中段 20 字做包含匹配（前缀因题号偏移仍有失败可能）
+        mid = n[3:23]
+        if len(mid) >= 10:
+            for k in self._pending_judge:
+                if k and mid in k:
+                    return k
+        return None
+
+    # ---------------- 答案记忆 ----------------
+    def _load_memory(self):
+        try:
+            with open(self._mem_file, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self._memory = data
+        except Exception:
+            self._memory = {}
+
+    def _save_memory(self):
+        try:
+            # 记忆上限 2000 条，超出时丢掉最早的（dict 保序，先插先出）
+            if len(self._memory) > 2000:
+                for k in list(self._memory.keys())[: len(self._memory) - 2000]:
+                    self._memory.pop(k, None)
+            with open(self._mem_file, "w", encoding="utf-8") as f:
+                json.dump(self._memory, f, ensure_ascii=False)
+        except Exception as e:
+            log("答案记忆保存失败:", e)
+
+    def _mem_lookup(self, stem):
+        """查记忆。命中 right 直接返回答案；wrong 只返回已知错的答案（供换答案）。"""
+        sig = self._norm_stem(stem)
+        rec = self._memory.get(sig)
+        if not rec:
+            # 容忍题干的标点/空白差异（字体解码前后、批阅页与答题页的转义不同）：
+            # 只比前 40 个非标点字符
+            key = re.sub(r"[。！？，、；：（）()？！.\s]", "", sig)[:40]
+            for k, v in self._memory.items():
+                if key and key == re.sub(r"[。！？，、；：（）()？！.\s]", "", k)[:40]:
+                    rec = v
+                    break
+        return rec
+
+    def _mem_record(self, stem, answer, verdict):
+        """记录一条答案记忆。verdict: right/wrong。"""
+        sig = self._norm_stem(stem)
+        if not sig:
+            return
+        prev = self._memory.get(sig) or {}
+        # 已有 right 记录不被 wrong 覆盖（答案可能被字体解码差异污染）
+        if prev.get("verdict") == "right" and verdict == "wrong":
+            return
+        if prev.get("verdict") == "wrong" and verdict == "wrong":
+            # 连续答错同一题：记住两个错答案，下次全避开
+            bad = prev.get("bad") or [prev.get("answer")]
+            if answer not in bad:
+                bad.append(answer)
+            self._memory[sig] = {"answer": answer, "verdict": "wrong", "bad": [b for b in bad if b]}
+        else:
+            self._memory[sig] = {"answer": answer, "verdict": verdict}
+        self._save_memory()
+
+    @staticmethod
+    def _norm_stem(s):
+        """题干归一化：批阅页与答题页的空白/换行差异很大，比对前一律去掉空白。"""
+        return re.sub(r"\s+", "", s or "")[:60]
 
     def _try_answer_generic(self, frame):
         """兜底：对非标准结构的题目弹窗（视频内插入题等），点第一个选项并点确定/提交。"""
@@ -2096,25 +2845,87 @@ class ChaoxingBot:
                     return {"kind": "click", "letters": self.ai.fallback(qtype, options)}
                 return {"kind": "fill", "values": self.ai.fallback(qtype, blank_count=q.get("blankCount", 1))}
 
+        # 答案记忆：优先复用已验证正确的答案；错题答案告知 AI 避开
+        rec = self._mem_lookup(stem)
+        # 主观题（text）费 token 且服务端不自动判分，同一题只答一次：
+        # 以归一化题干为键持久记录，重进课程/回顾页不再重复生成。
+        if qtype == "text":
+            tkey = self._norm_stem(stem)
+            if tkey in self._text_done:
+                return None
+        rec = self._mem_lookup(stem)
+        avoid = ""
+        if rec and rec.get("verdict") == "right":
+            cached = str(rec.get("answer") or "")
+            if cached:
+                # 判断题/选择题缓存的是字母或「正确/错误」；填空缓存的是文本
+                if qtype in ("judge",):
+                    if cached in ("正确", "错误", "对", "错", "true", "false", "A", "B"):
+                        letters = {"正确": "正确", "对": "正确", "true": "正确",
+                                   "错误": "错误", "错": "错误", "false": "错误",
+                                   "A": "正确", "B": "错误"}.get(cached)
+                        if letters:
+                            log("命中记忆(已验证正确): %s" % cached)
+                            return {"kind": "click", "letters": [letters]}
+                elif qtype in ("single", "multi"):
+                    is_multi = (qtype == "multi")
+                    ls = [c for c in cached.upper() if c in "ABCDEFGH"]
+                    if ls:
+                        log("命中记忆(已验证正确): %s" % cached)
+                        return {"kind": "click", "letters": ls if is_multi else ls[:1]}
+                elif qtype == "fill":
+                    vals = [v for v in cached.split("、") if v]
+                    if len(vals) >= max(q.get("blankCount", 1), 1) and all(v for v in vals):
+                        log("命中记忆(已验证正确): %s" % cached)
+                        return {"kind": "fill", "values": vals[:max(q.get("blankCount", 1), 1)]}
+        elif rec and rec.get("verdict") == "wrong":
+            bads = [str(b) for b in (rec.get("bad") or [rec.get("answer")]) if b]
+            if bads:
+                avoid = "。注意：以下答案之前答错过，请务必给出不同的答案：%s" % "、".join(bads[:3])
+                log("记忆提示：该题之前答错(%s)，换答案重试" % "、".join(bads[:3]))
+                # 判断题直接翻转已知错答案（二选一，翻转即正确）
+                if qtype == "judge":
+                    wrong_ans = bads[0]
+                    flip = "错误" if wrong_ans in ("正确", "对", "true", "A") else "正确"
+                    log("判断题按记忆翻转：%s → %s" % (wrong_ans, flip))
+                    return {"kind": "click", "letters": [flip]}
+
         if qtype == "judge":
             return try_ai(lambda: {"kind": "click", "letters": [self.ai.solve_judge(stem)]}, "click")
         if qtype == "multi":
-            return try_ai(lambda: {"kind": "click", "letters": self.ai.solve_choice(stem, options, multi=True)}, "click")
+            return try_ai(lambda: {"kind": "click", "letters": self._solve_choice_avoid(avoid, stem, options, multi=True)}, "click")
         if qtype == "fill":
-            return try_ai(lambda: {"kind": "fill", "values": self.ai.solve_fill(stem, q.get("blankCount", 1))}, "fill")
+            return try_ai(lambda: {"kind": "fill", "values": self._solve_fill_avoid(avoid, stem, q.get("blankCount", 1))}, "fill")
         if qtype == "text":
+            tkey = self._norm_stem(stem)
+            if tkey in self._text_done:
+                return None
             return try_ai(lambda: {"kind": "fill", "values": [self.ai.solve_text(stem)]}, "fill")
         # 单选（默认）
-        return try_ai(lambda: {"kind": "click", "letters": [self.ai.solve_choice(stem, options, multi=False)]}, "click")
+        return try_ai(lambda: {"kind": "click", "letters": [self._solve_choice_avoid(avoid, stem, options, multi=False)]}, "click")
+
+    def _solve_choice_avoid(self, avoid, stem, options, multi):
+        """选择题求解；avoid 非空时把「之前答错」的信息并进题干提示 AI。"""
+        letters = self.ai.solve_choice(stem + avoid if avoid else stem, options, multi)
+        return letters
+
+    def _solve_fill_avoid(self, avoid, stem, count):
+        """填空求解；avoid 单独传给 solve_fill（不拼进题干，避免被解析器当抄题丢弃）。"""
+        return self.ai.solve_fill(stem, count, avoid=avoid)
 
     def _apply(self, frame, q, answer):
         try:
             if answer["kind"] == "click":
                 n = frame.evaluate(ANSWER_CLICK_JS, {"idx": q["idx"], "letters": answer["letters"]})
                 log("作答[%s] 第%d题 选 %s (%d项)" % (q.get("type"), q.get("idx") + 1, answer["letters"], n))
+                self._pending_judge[self._norm_stem(q.get("stem"))] = "、".join(map(str, answer["letters"]))
             else:
                 n = frame.evaluate(ANSWER_FILL_JS, {"idx": q["idx"], "values": answer["values"]})
                 log("作答[%s] 第%d题 填 %s" % (q.get("type"), q.get("idx") + 1, answer["values"]))
+                self._pending_judge[self._norm_stem(q.get("stem"))] = "、".join(map(str, answer["values"]))
+            # 主观题作答成功后标记，防止同卷重进时重复生成答案
+            if q.get("type") == "text":
+                self._text_done.add(self._norm_stem(q.get("stem")))
         except Exception as e:
             log("答题点击失败:", e)
             if self.debug_html:

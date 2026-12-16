@@ -42,6 +42,24 @@ def main():
 
     if not (cfg.get("ai") or {}).get("api_key"):
         print("警告：未配置 AI api_key，题目将无法自动作答（视频照常刷）。")
+    else:
+        # 启动自检：真发一次最小请求。之前「接了 AI 但正确率极低」就是因为在用坏 key/
+        # 错模型默默走兜底答案，日志只写「AI 不可用」，用户看不出是配置问题。
+        from ai import AISolver
+
+        _s = AISolver(cfg.get("ai") or {})
+        try:
+            _r = _s.solve_judge("1+1=2")
+            print("AI 自检通过：model=%s，判断样例返回 %s" % (_s.model, _r))
+        except Exception as _e:  # noqa: BLE001
+            print("=" * 60)
+            print("AI 自检失败：%s" % _e)
+            print("AI 不可用时所有题目都会用随机兜底答案，正确率会非常低。")
+            print("请检查 config.json 的 ai.base_url / ai.api_key / ai.model。")
+            print("=" * 60)
+            ans = input("仍要继续（题目基本靠猜）？[y/N] ").strip().lower()
+            if ans != "y":
+                sys.exit(1)
 
     from chaoxing import ChaoxingBot
 

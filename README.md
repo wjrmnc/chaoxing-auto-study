@@ -1,15 +1,28 @@
 # 学习通（超星）自动学习脚本
 
-基于 **Python + Playwright** 的学习通课程辅助工具：自动登录 → 遍历章节 → 播放视频 → 作答插入题 / 章节测验 / 作业 → 断点续学。
+基于 **Python + Playwright** 的学习通课程辅助工具：自动登录 → 遍历章节 → 播放视频 → AI 作答插入题 / 章节测验 / 作业 → 批阅判定 → 答题记忆积累 → 断点续学。
 
 > ⚠️ **仅供个人学习交流使用**。使用前请自行确认是否符合所在学校与平台的规定，一切后果由使用者承担（见文末免责声明）。
 
 | 项 | 内容 |
 |---|---|
-| 最新版本 | **v1.2.1**（2026-12-02） |
-| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.2.1.zip`，15 个文件平铺在 zip 根目录，无需编译 |
+| 最新版本 | **v1.2.2**（2026-12-16） |
+| 下载 | [Releases](https://github.com/wjrmnc/chaoxing-auto-study/releases/latest) — `chaoxing-auto-study-v1.2.2.zip`，15 个文件平铺在 zip 根目录，无需编译 |
 | 运行环境 | Linux（含无桌面服务器）、Windows 均可；Python 3.8+ |
 | 许可证 | CC BY-NC-SA 4.0（非商业 · 署名 · 相同方式共享） |
+
+---
+
+## v1.2.2 相对 v1.2.1 的变化
+
+**AI 答题准确率与提交可靠性全面重构**（真机多课程实测：章节测验从大量错题提升到接近全对）：
+
+- **自洽投票**：选择 / 判断 / 填空题同一题 AI 采样多次取多数票（`ai.vote_n` / `ai.vote_n_judge`，判断题默认 5 次）。实测单次作答判断题 3/5 正确，5 次投票后 4/5；继续加到 9 次无额外提升。
+- **推理模型兜底计算题**：填空 / 计算 / 列举类简答自动改用推理模型（`ai.reasoner_model`，默认 `deepseek-reasoner`）。实测 chat 版连 `2^3+9-4` 都算错，reasoner 版直接给对。
+- **AI 启动自检**：启动时真发一次最小请求验证 key / 模型可用，坏 key、错模型不再默默走兜底答案。
+- **答题记忆**：批阅后把「题干 → 正确答案」写入 `answer_memory.json`（上限 2000 条），下次遇到原题直接命中，不再调用 AI；答错过的题记录为「避开项」，判断题自动翻转、选择题主动避开。
+- **提交完整性**：多选 / 填空 / 简答的提交链路修复（多选答案拼接、填空编辑器逐空写入、简答题 `answer<id>` 编辑器定位），并加死循环保护（同一小节最多重答 3 次）。
+- **文档**：`使用教程.md` 补全 Windows 双击安装、配置字段说明（含投票与推理模型）、FAQ。
 
 ---
 
@@ -20,8 +33,10 @@
 | 自动登录 | 账号密码登录，`login_state.json` 复用会话；遇到验证码自动转为手动处理 |
 | 课程遍历 | `course_name` / `course_names` 关键字模糊匹配，多门课程依次处理 |
 | 视频播放 | 默认 **1 倍速真实播放**（真实点击播放按钮），以服务端「任务点清零」判定完成，而不是前端进度条 |
-| 多视频课时 | 同一小节包含多个视频时按顺序逐个播放，全部完成才算整节完成（v1.1.1 修复） |
+| 多视频课时 | 同一小节包含多个视频时按顺序逐个播放，全部完成才算整节完成 |
 | 自动答题 | 单选 / 多选 / 判断 / 填空 / 简答；支持任意 OpenAI 兼容接口（DeepSeek、智谱、通义、OpenAI 等） |
+| 自洽投票 | 每题多次采样多数票定答案，判断题独立配置更高采样（v1.2.2） |
+| 答题记忆 | 批阅后记录正确答案，原题下次直接命中不调 AI（v1.2.2） |
 | 图片题 OCR | `rapidocr` 3.x 与 `rapidocr-onnxruntime` 双 API 自适应，图片题可识别选项 |
 | 断点续学 | `progress.json` 记录已完成课时，重启后自动跳过 |
 | 异常兜底 | AI 不可用时熔断 5 分钟并改用兜底答案，保证能提交、能解锁任务点 |
@@ -35,7 +50,7 @@
 ### 方式一：Releases 一键包（推荐）
 
 ```bash
-unzip chaoxing-auto-study-v1.2.1.zip -d chaoxing
+unzip chaoxing-auto-study-v1.2.2.zip -d chaoxing
 cd chaoxing
 bash install.sh                 # 普通用户运行即可，脚本内部按需调用 sudo
 vim config.json                 # 填写账号密码与 AI key（首次由 config.example.json 自动生成）
@@ -74,7 +89,6 @@ notepad config.json                 # 填 username / password / ai.api_key
 - 一键安装失败时，按 `使用教程.md` 第三章「3.7 手动安装」逐条执行：`python -m venv venv` → `pip install -r requirements.txt` → `playwright.exe install chromium`（**不要加 `--with-deps`**，那是 Linux 装系统库用的）。
 - 后台常驻：任务计划程序（触发器「登录时」，程序 `venv\Scripts\python.exe`，参数 `main.py`），或 `Start-Process -WindowStyle Hidden`；日志中文乱码先 `chcp 65001`（`run.bat` 已自动处理）。
 - 在 Git Bash 里跑 `install.sh` 不行——它按 Linux 发行版设计，Windows 用 `install.bat`。
-
 
 ---
 
@@ -127,6 +141,10 @@ notepad config.json                 # 填 username / password / ai.api_key
     "base_url": "https://api.deepseek.com/v1",
     "api_key": "",
     "model": "deepseek-chat",
+    "vote_n": 3,
+    "vote_n_judge": 5,
+    "reasoner_model": "deepseek-reasoner",
+    "use_reasoner_fill": true,
     "max_retries": 3,
     "knowledge_hint": "你的课程名称",
     "proxy": ""
@@ -159,11 +177,17 @@ notepad config.json                 # 填 username / password / ai.api_key
 | `debug_html` | `false` | 调试开关，保存页面 HTML 快照 |
 | `ai.base_url` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `ai.api_key` | `""` | 留空则跳过 AI 答题、走兜底（视频照常刷） |
-| `ai.model` | `deepseek-chat` | 模型名 |
+| `ai.model` | `deepseek-chat` | 选择/判断题模型 |
+| `ai.vote_n` | `3` | 选择 / 填空题每题采样次数（多数票）；1 = 省钱模式 |
+| `ai.vote_n_judge` | `5` | 判断题每题采样次数；实测 5→9 无提升，不建议更高 |
+| `ai.reasoner_model` | `deepseek-reasoner` | 填空 / 计算题推理模型 |
+| `ai.use_reasoner_fill` | `true` | 填空 / 计算题改用推理模型，正确率明显更高 |
 | `ai.max_retries` | `3` | 单题 AI 重试次数 |
 | `ai.knowledge_hint` | — | 给模型的课程背景提示，可提高答案质量 |
 | `ai.proxy` | `""` | 仅 AI 请求走代理时填写 |
 | `ocr.enabled` | `true` | 是否启用 OCR 识别图片题 |
+
+> **准确率与费用**：投票次数越多越准也越贵。默认 `vote_n=3, vote_n_judge=5` 是实测平衡点；简答/论述题不走投票。数学/计算类简答自动用 `reasoner_model`，其单次调用 5~25 秒但推理内含自洽，不再额外投票。
 
 ---
 
@@ -179,7 +203,7 @@ notepad config.json                 # 填 username / password / ai.api_key
 | `./stop.sh` | 停止运行（进度已保存在 `progress.json`，下次自动续学） |
 | `.\venv\Scripts\python.exe main.py --course "课程名"` | Windows 前台运行；`--course` 可写多次 |
 
-- 上表前 6 行是 **Linux** 脚本；Windows 直接用 `venv\Scripts\python.exe main.py`，没有 start/stop/status 脚本。
+- 上表前 6 行是 **Linux** 脚本；Windows 直接用 `venv\Scripts\python.exe main.py`（或双击 `run.bat`），没有 start/stop/status 脚本。
 - **无桌面服务器**：`config.json` 中 `headless: true`，否则会因缺少图形界面直接报错。
 - 扫码 / 滑块验证：首次登录建议有头运行一次，人工完成后会生成 `login_state.json`，后续可无头复用。
 
@@ -188,10 +212,11 @@ notepad config.json                 # 填 username / password / ai.api_key
 ## 工作方式（重要）
 
 1. **1 倍速真实播放**：脚本点击播放器真实播放按钮，按 1 倍速推进，不做前端快进。完成判定看服务端 `jobcount`（任务点是否清零），而不是 `video.currentTime`。
-2. **多视频课时**：一个知识点下有多个视频时，逐个播放并分别校验任务点；全部清零才算整节完成。历史上只播第一个视频的 bug 已在 v1.1.1 修复。
+2. **多视频课时**：一个知识点下有多个视频时，逐个播放并分别校验任务点；全部清零才算整节完成。
 3. **断点续学**：每完成一个课时写入 `progress.json`（key 形如 `课程ID|知识点ID`），重启后跳过。
-4. **答题链路**：读取题目 → 有图片则 OCR → 调 AI 生成答案 → 置信度低或调用失败时走兜底 → 提交并校验结果。AI 连续失败会熔断 5 分钟（300 秒），期间不阻塞视频播放。
-5. **风控提示**：不要调高 `video_rate`、不要多设备同时登录同一账号、不要把 `poll_interval` 设得过小。脚本已按「正常观看节奏」设计，人为提速只会增加异常判定风险。
+4. **答题链路**：读取题目 → 图片题先 OCR → 查答题记忆（命中直接用）→ AI 多次采样多数票 → 计算类改推理模型 → 置信度低或失败走兜底 → 提交并读取批阅结果 → 把判定出的正确答案写回记忆。
+5. **死循环保护**：同一小节最多自动重答 3 次，超过即跳过，防止异常页面导致无限刷题。
+6. **风控提示**：不要调高 `video_rate`、不要多设备同时登录同一账号、不要把 `poll_interval` 设得过小。脚本已按「正常观看节奏」设计，人为提速只会增加异常判定风险。
 
 ---
 
@@ -204,7 +229,8 @@ notepad config.json                 # 填 username / password / ai.api_key
 | 登录后卡在验证码 / 滑块 | 改有头模式运行，手动完成一次；生成 `login_state.json` 后即可复用 |
 | 视频不动、进度条不走 | 查看 `run.log` 是否卡在 `idle_timeout`；确认未被平台要求重新登录；必要时 `./stop.sh` 后重启 |
 | 题目标记为「跳过 AI」 | `ai.api_key` 为空。填写后重跑，只补未完成课时 |
-| 题目答案不对 | 提高 `ai.knowledge_hint` 的相关性，或在 `ai.model` 上换更强的模型 |
+| 启动时「AI 自检失败」 | `ai.base_url` / `ai.api_key` / `ai.model` 配置有误（坏 key、错模型名、网络不通），按提示修正；选 `y` 继续则题目基本靠猜 |
+| 题目答案不对 | 填好 `ai.knowledge_hint`；确认 `use_reasoner_fill: true`（计算题必须靠推理模型）；不要用 `deepseek-v4-pro`（实测长 prompt 下常返回空内容） |
 | 图片题识别失败 | 确认 `ocr.enabled: true`；查看启动自检输出的 `OCR_MODULE` 是否为 `rapidocr.main` 或 `rapidocr_onnxruntime` |
 | 后台跑了但进程没起来 | `./status.sh` 看进程；systemd 方式失败时 `journalctl -u cxbot` 查原因 |
 | 想从头重跑某门课 | 删除 `progress.json` 中对应课程的 key（或整文件改名备份） |
@@ -221,10 +247,10 @@ notepad config.json                 # 填 username / password / ai.api_key
 
 ```
 chaoxing-auto-study/
-├── ai.py                  # AI 答题：Prompt 构造、OpenAI 兼容调用、重试
-├── chaoxing.py            # 主逻辑：登录、遍历、视频播放、任务点校验、答题编排
+├── ai.py                  # AI 答题：投票采样、推理模型调度、记忆读写、重试
+├── chaoxing.py            # 主逻辑：登录、遍历、视频播放、任务点校验、答题与批阅编排
 ├── ocr.py                 # OCR 封装：rapidocr 3.x / rapidocr-onnxruntime 双 API
-├── main.py                # 入口：读配置、命令行参数、启动/收尾
+├── main.py                # 入口：读配置、命令行参数、AI 自检、启动/收尾
 ├── install.bat            # Windows 一键安装入口（双击即用）
 ├── install.ps1            # Windows 一键安装实现（6 步，含镜像/OCR 回退）
 ├── run.bat                # Windows 前台运行（自动 UTF-8）
@@ -233,13 +259,11 @@ chaoxing-auto-study/
 ├── start.sh               # 后台运行（systemd-run 托管，回退 nohup）
 ├── status.sh              # 查看状态与日志
 ├── stop.sh                # 停止运行
-├── config.example.json    # 配置模板
-├── venv/                  # （安装后生成）Python 虚拟环境
-├── browsers/              # （安装后生成）Chromium 内核约 750 MB，别手动删
+├── config.example.json    # 配置模板（含投票/推理模型字段）
 ├── requirements.txt       # Python 依赖
-├── 使用教程.md             # 面向新手的图文步骤
+├── 使用教程.md             # 面向新手的图文步骤（Linux + Windows 全流程）
 ├── tools/                 # 开发与调试脚本（不随一键包发布）
-└── tools/legacy/          # 历史脚本（旧部署方式，仅存档）
+└── venv/ browsers/        # （安装后生成）虚拟环境与 Chromium 内核，别手动删
 ```
 
 > 仓库根目录只放「发布用」的 15 个文件（12 个跨平台/Linux + 3 个 Windows 脚本），与 Releases 的 zip 一一对应；开发调试脚本统一放在 `tools/`，避免新手误执行。
@@ -264,11 +288,11 @@ chaoxing-auto-study/
 | `test_extract_dump.py` / `shot_ocr.sh` | HTML 结构 dump 与 OCR 截图验证 |
 | `apply_ip.sh` / `set_proxy.py` | 网络环境相关辅助 |
 
-修改代码后请同步三处：本地一键包目录 → `学习通自动刷课一键包.zip` → Releases 资产（见 `使用教程.md` 的发布流程）。发布前确认：
+发布前确认：
 
 - 15 个文件平铺在 zip 根目录，`.sh` 权限 755、`.bat`/`.ps1` 用 CRLF（`install.ps1` 带 UTF-8 BOM）、其余 644；
-- 不含 `config.json`、`progress.json`、`login_state.json`、`run.log`、`__pycache__`；
-- 不含真实手机号、密码、API Key、内网地址。
+- 不含 `config.json`、`progress.json`、`login_state.json`、`answer_memory.json`、`font_map_cache.json`、`run.log`、`install.log`、`user_data/`、`__pycache__`；
+- 对 zip 内所有文件跑一遍隐私扫描（手机号 / `sk-` key / 内网地址 / PAT 正则），不只扫 `.py`。
 
 ---
 

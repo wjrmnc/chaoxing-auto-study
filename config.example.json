@@ -22,6 +22,10 @@
     "base_url": "https://api.deepseek.com/v1",
     "api_key": "",
     "model": "deepseek-chat",
+    "vote_n": 3,
+    "vote_n_judge": 5,
+    "reasoner_model": "deepseek-reasoner",
+    "use_reasoner_fill": true,
     "max_retries": 3,
     "knowledge_hint": "你的课程名称",
     "proxy": ""
